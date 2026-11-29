@@ -23,7 +23,7 @@ import {
 } from './indoorScene.js';
 import { ARNavigationController } from './arNavigation.js';
 import { LiveGuidedScanner } from './liveScanner.js';
-import { buildFinalized3DScene } from './semantic3DBuilder.js';
+import { buildFinalized3DScene, disposeSceneGroup } from './semantic3DBuilder.js';
 import { validateSceneGraph, isSceneUsable } from './types/sceneSchema.js';
 
 // --- Configurable API base URL (set VITE_API_BASE_URL env var for production backend) ---
@@ -355,6 +355,7 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
   clearNavigationPath();
   if (currentModelGroup) {
     scene.remove(currentModelGroup);
+    disposeSceneGroup(currentModelGroup);
   }
 
   const dims = sceneGraph.room_dimensions;

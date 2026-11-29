@@ -117,17 +117,21 @@ function createSlamTrajectoryAndFrustumGroup(slamTelemetry) {
   const group = new THREE.Group();
   group.name = 'SLAM_TrajectoryAndFrustum';
 
+  let trajectoryLine = null;
   if (Array.isArray(slamTelemetry?.trajectory) && slamTelemetry.trajectory.length >= 2) {
     const pts = slamTelemetry.trajectory.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
     const trajGeom = new THREE.BufferGeometry().setFromPoints(pts);
     const trajMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, linewidth: 2 });
-    const trajLine = new THREE.Line(trajGeom, trajMat);
-    group.add(trajLine);
+    trajectoryLine = new THREE.Line(trajGeom, trajMat);
+    trajectoryLine.name = 'SLAM_TrajectoryLine';
+    group.add(trajectoryLine);
   }
 
+  let frustumGroup = null;
   const pose = slamTelemetry?.final_camera_pose;
   if (pose && Array.isArray(pose.position)) {
     const frustum = new THREE.Group();
+    frustum.name = 'SLAM_CameraFrustum';
     const fZ = -0.34;
     const fW = 0.21;
     const fH = 0.15;
@@ -156,10 +160,93 @@ function createSlamTrajectoryAndFrustumGroup(slamTelemetry) {
     frustum.rotation.order = 'YXZ';
     frustum.rotation.y = pose.yaw || 0;
     frustum.rotation.x = pose.pitch || 0;
+    frustumGroup = frustum;
     group.add(frustum);
   }
 
+  group.userData.trajectoryLine = trajectoryLine;
+  group.userData.frustumGroup = frustumGroup;
   return group;
+}
+
+/**
+ * Builds a Three.js Mesh from a validated v1 surface_mesh object.
+ * Returns null if the mesh is empty or has no triangles.
+ */
+export async function createReconstructedSurfaceMesh(sm, index = 0) {
+  const verts = sm?.vertices || sm?.positions;
+  const indices = sm?.indices;
+  if (!verts || !indices || verts.length === 0 || indices.length === 0) {
+    return null;
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geom.setIndex(indices);
+
+  if (sm.normals && sm.normals.length === verts.length) {
+    geom.setAttribute('normal', new THREE.Float32BufferAttribute(sm.normals, 3));
+  } else {
+    geom.computeVertexNormals();
+  }
+
+  const hasColors = Array.isArray(sm.colors) && sm.colors.length === verts.length;
+  if (hasColors) {
+    geom.setAttribute('color', new THREE.Float32BufferAttribute(sm.colors, 3));
+  }
+
+  if (sm.uvs && sm.uvs.length > 0) {
+    geom.setAttribute('uv', new THREE.Float32BufferAttribute(sm.uvs, 2));
+  }
+
+  geom.computeBoundingSphere();
+
+  const tex = sm.image_base64 ? await loadHighResTexture(sm.image_base64) : null;
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex || null,
+    color: hasColors || tex ? 0xffffff : 0x94a3b8,
+    vertexColors: hasColors,
+    roughness: 0.78,
+    metalness: 0.05,
+    side: THREE.DoubleSide
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.name = sm.id || `ReconstructedSurfaceMesh_${index}`;
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+/**
+ * Disposes all geometries, materials, and textures inside a Three.js group.
+ */
+export function disposeSceneGroup(group) {
+  if (!group) return;
+  group.traverse((obj) => {
+    if (obj.geometry) {
+      obj.geometry.dispose();
+    }
+    if (obj.material) {
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m.map) m.map.dispose();
+        m.dispose();
+      }
+    }
+  });
+}
+
+/**
+ * Toggles visibility of reconstructed scene layers independently.
+ */
+export function setSceneLayerVisibility(rootGroup, { mesh, pointCloud, trajectory, frustum } = {}) {
+  const layers = rootGroup?.userData?.layers;
+  if (!layers) return;
+  if (typeof mesh === 'boolean' && layers.surfaceMeshGroup) layers.surfaceMeshGroup.visible = mesh;
+  if (typeof pointCloud === 'boolean' && layers.pointCloud) layers.pointCloud.visible = pointCloud;
+  if (typeof trajectory === 'boolean' && layers.trajectoryLine) layers.trajectoryLine.visible = trajectory;
+  if (typeof frustum === 'boolean' && layers.frustumGroup) layers.frustumGroup.visible = frustum;
 }
 
 /**
@@ -212,37 +299,23 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   gridHelper.material.transparent = true;
   rootGroup.add(gridHelper);
 
-  // 2. Solid 3D Depth-Relief Surface Keyframe Meshes (Eliminates gaps/dots!)
-  for (const sm of sceneGraph.surface_meshes || []) {
-    if (!sm.positions || !sm.indices || sm.indices.length === 0) continue;
-
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.Float32BufferAttribute(sm.positions, 3));
-    if (sm.uvs && sm.uvs.length > 0) {
-      geom.setAttribute('uv', new THREE.Float32BufferAttribute(sm.uvs, 2));
+  // 2. Reconstructed 3D Surface Meshes (`surface_meshes`)
+  const surfaceMeshGroup = new THREE.Group();
+  surfaceMeshGroup.name = 'SLAM_SurfaceMeshes';
+  const rawMeshes = sceneGraph.surface_meshes || [];
+  for (let i = 0; i < rawMeshes.length; i++) {
+    const mesh = await createReconstructedSurfaceMesh(rawMeshes[i], i);
+    if (mesh) {
+      surfaceMeshGroup.add(mesh);
+      interactableMeshes.push(mesh);
     }
-    geom.setIndex(sm.indices);
-    geom.computeVertexNormals();
-
-    const tex = await loadHighResTexture(sm.image_base64);
-    const mat = new THREE.MeshBasicMaterial({
-      map: tex || null,
-      color: 0xffffff,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.92,
-      depthWrite: true
-    });
-
-    const mesh = new THREE.Mesh(geom, mat);
-    mesh.name = sm.id || 'SolidDepthSurface';
-    rootGroup.add(mesh);
-    interactableMeshes.push(mesh);
   }
+  rootGroup.add(surfaceMeshGroup);
 
   // 3. Dense Overlapping 3D Surfel Cloud (`gaussian_splats`)
+  let splatCloud = null;
   if (sceneGraph.gaussian_splats && sceneGraph.gaussian_splats.count > 0) {
-    const splatCloud = create3DGaussianSplatCloud(sceneGraph.gaussian_splats);
+    splatCloud = create3DGaussianSplatCloud(sceneGraph.gaussian_splats);
     if (splatCloud) {
       splatCloud.renderOrder = 2;
       rootGroup.add(splatCloud);
@@ -250,11 +323,19 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   }
 
   // 4. Cyan 3D Camera Trajectory Line + White Wireframe Camera Frustum (`slam_telemetry`)
+  let slamVis = null;
   if (sceneGraph.slam_telemetry) {
-    const slamVis = createSlamTrajectoryAndFrustumGroup(sceneGraph.slam_telemetry);
+    slamVis = createSlamTrajectoryAndFrustumGroup(sceneGraph.slam_telemetry);
     slamVis.renderOrder = 3;
     rootGroup.add(slamVis);
   }
+
+  rootGroup.userData.layers = {
+    surfaceMeshGroup,
+    pointCloud: splatCloud,
+    trajectoryLine: slamVis?.userData?.trajectoryLine || null,
+    frustumGroup: slamVis?.userData?.frustumGroup || null
+  };
 
   // 5. Register Scanned 3D Obstacles in A* Pathfinder
   // H-06 fix: only furniture-class objects become navigation obstacles

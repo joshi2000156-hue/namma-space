@@ -377,6 +377,211 @@ def regularize_room(P: np.ndarray):
     return Q, T
 
 
+def _empty_surface_mesh(confidence: float = 0.0, voxel_size: float = 0.08) -> dict:
+    return {
+        "vertices": [],
+        "indices": [],
+        "normals": [],
+        "colors": [],
+        "vertex_count": 0,
+        "triangle_count": 0,
+        "coordinate_system": "right-handed",
+        "units": "meters",
+        "quality": {
+            "confidence": round(float(confidence), 3),
+            "is_partial": True,
+            "voxel_size_m": round(float(voxel_size), 3),
+            "coverage_ratio": 0.0,
+        },
+    }
+
+
+def build_surface_mesh(
+    points: np.ndarray,
+    colors: np.ndarray = None,
+    voxel_size: float = 0.08,
+    max_voxels: int = 35000,
+) -> dict:
+    """
+    Reconstructs a conservative, gap-respecting triangle surface mesh from fused 3D points
+    using sparse voxel-centroid meshing. Never fabricates unseen walls/floors/ceilings.
+    """
+    P = np.asarray(points, dtype=np.float64)
+    if P.ndim != 2 or P.shape[1] != 3 or len(P) == 0:
+        return _empty_surface_mesh(0.0, voxel_size)
+
+    valid = np.isfinite(P).all(axis=1) & (np.abs(P).max(axis=1) < 500.0)
+    if colors is not None:
+        C = np.asarray(colors, dtype=np.float64)
+        if C.shape == P.shape:
+            valid &= np.isfinite(C).all(axis=1)
+            C = C[valid]
+            if len(C) > 0 and C.max() > 1.0:
+                C = C / 255.0
+            C = np.clip(C, 0.0, 1.0)
+        else:
+            C = None
+    else:
+        C = None
+
+    P = P[valid]
+    if len(P) < 9:
+        return _empty_surface_mesh(0.0, voxel_size)
+    if C is None:
+        C = np.full_like(P, 0.72)
+
+    vs = float(max(0.02, voxel_size))
+    keys = np.floor(P / vs).astype(np.int64)
+    uniq_keys, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+    nv = len(uniq_keys)
+
+    # Adaptively coarsen voxel size if cloud exceeds max_voxels budget
+    if nv > max_voxels:
+        scale_up = (nv / max_voxels) ** (1.0 / 3.0)
+        vs = round(vs * scale_up, 3)
+        keys = np.floor(P / vs).astype(np.int64)
+        uniq_keys, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+        nv = len(uniq_keys)
+
+    if nv < 4:
+        return _empty_surface_mesh(0.0, vs)
+
+    inv = inv.ravel()
+    cf = cnt.astype(np.float64)
+    V = np.stack([np.bincount(inv, P[:, k], nv) for k in range(3)], axis=1) / cf[:, None]
+    VC = np.stack([np.bincount(inv, C[:, k], nv) for k in range(3)], axis=1) / cf[:, None]
+
+    # Map integer voxel coordinates -> vertex index
+    voxel_map = {tuple(int(x) for x in k): idx for idx, k in enumerate(uniq_keys)}
+
+    max_edge_sq = (2.6 * vs) ** 2
+    seen_tris = set()
+    tris = []
+
+    def _try_add_tri(a: int, b: int, c: int):
+        if a == b or b == c or a == c:
+            return
+        key = tuple(sorted((a, b, c)))
+        if key in seen_tris:
+            return
+        va, vb, vc = V[a], V[b], V[c]
+        e1 = vb - va
+        e2 = vc - va
+        e3 = vc - vb
+        if (
+            np.dot(e1, e1) > max_edge_sq
+            or np.dot(e2, e2) > max_edge_sq
+            or np.dot(e3, e3) > max_edge_sq
+        ):
+            return
+        cross = np.cross(e1, e2)
+        if np.dot(cross, cross) < 1e-12:
+            return
+        seen_tris.add(key)
+        tris.append((a, b, c))
+
+    def _emit_quad_or_tri(i0, i1, i2, i3):
+        present = [idx for idx in (i0, i1, i2, i3) if idx is not None]
+        if len(present) == 4:
+            _try_add_tri(i0, i1, i2)
+            _try_add_tri(i0, i2, i3)
+        elif len(present) == 3:
+            _try_add_tri(present[0], present[1], present[2])
+
+    for (x, y, z), i000 in voxel_map.items():
+        # 3 orthogonal 2x2 planes
+        ix1 = voxel_map.get((x + 1, y, z))
+        iy1 = voxel_map.get((x, y + 1, z))
+        iz1 = voxel_map.get((x, y, z + 1))
+
+        ixy = voxel_map.get((x + 1, y + 1, z))
+        ixz = voxel_map.get((x + 1, y, z + 1))
+        iyz = voxel_map.get((x, y + 1, z + 1))
+
+        xy_ok = ix1 is not None and iy1 is not None and ixy is not None
+        xz_ok = ix1 is not None and iz1 is not None and ixz is not None
+        yz_ok = iy1 is not None and iz1 is not None and iyz is not None
+
+        _emit_quad_or_tri(i000, ix1, ixy, iy1)
+        _emit_quad_or_tri(i000, ix1, ixz, iz1)
+        _emit_quad_or_tri(i000, iy1, iyz, iz1)
+
+        # 2 diagonal vertical planes for 45-deg angled walls (only if orthogonal planes didn't span)
+        if not xy_ok and not yz_ok:
+            ixyz = voxel_map.get((x + 1, y + 1, z + 1))
+            if ixz is not None and iy1 is not None and ixyz is not None:
+                _emit_quad_or_tri(i000, ixz, ixyz, iy1)
+            if ix1 is not None and iz1 is not None and iyz is not None and ixy is not None:
+                _emit_quad_or_tri(ix1, iz1, iyz, ixy)
+
+    if len(tris) < 2:
+        return _empty_surface_mesh(0.0, vs)
+
+    tri_arr = np.asarray(tris, dtype=np.int64)
+    used_verts, remap = np.unique(tri_arr.ravel(), return_inverse=True)
+    tri_remapped = remap.reshape(-1, 3)
+    V_out = V[used_verts]
+    C_out = VC[used_verts]
+
+    # Compute area-weighted vertex normals
+    v0 = V_out[tri_remapped[:, 0]]
+    v1 = V_out[tri_remapped[:, 1]]
+    v2 = V_out[tri_remapped[:, 2]]
+    face_normals = np.cross(v1 - v0, v2 - v0)
+    vert_normals = np.zeros_like(V_out)
+    for corner in range(3):
+        np.add.at(vert_normals, tri_remapped[:, corner], face_normals)
+
+    n_norms = np.linalg.norm(vert_normals, axis=1, keepdims=True)
+    bad_n = (n_norms[:, 0] < 1e-9) | ~np.isfinite(n_norms[:, 0])
+    vert_normals[~bad_n] /= n_norms[~bad_n]
+    vert_normals[bad_n] = np.array([0.0, 1.0, 0.0])
+
+    coverage_ratio = float(len(used_verts) / max(1, nv))
+    confidence = round(min(1.0, 0.35 + 0.65 * coverage_ratio), 3)
+    is_partial = coverage_ratio < 0.75 or len(tris) < 50
+
+    return {
+        "vertices": np.round(V_out, 3).ravel().tolist(),
+        "indices": tri_remapped.ravel().astype(int).tolist(),
+        "normals": np.round(vert_normals, 3).ravel().tolist(),
+        "colors": np.round(C_out, 3).ravel().tolist(),
+        "vertex_count": int(len(V_out)),
+        "triangle_count": int(len(tri_remapped)),
+        "coordinate_system": "right-handed",
+        "units": "meters",
+        "quality": {
+            "confidence": confidence,
+            "is_partial": bool(is_partial),
+            "voxel_size_m": round(vs, 3),
+            "coverage_ratio": round(coverage_ratio, 3),
+        },
+    }
+
+
+def finalize_live_surface(payload: dict) -> dict:
+    """
+    Shared finalization for live scanning: takes accumulated points/colors from the live
+    scanner, applies the same surface mesh reconstruction as offline video scans, and
+    returns a validated surface_meshes array + quality telemetry.
+    """
+    pos_flat = payload.get("positions", [])
+    col_flat = payload.get("colors", [])
+    voxel_size = float(payload.get("voxel_size_m", 0.08))
+
+    if not pos_flat or len(pos_flat) < 27 or len(pos_flat) % 3 != 0:
+        return {"status": "ok", "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)]}
+
+    P = np.asarray(pos_flat, dtype=np.float64).reshape(-1, 3)
+    if col_flat and len(col_flat) == len(pos_flat):
+        C = np.asarray(col_flat, dtype=np.float64).reshape(-1, 3)
+    else:
+        C = None
+
+    mesh = build_surface_mesh(P, C, voxel_size=voxel_size)
+    return {"status": "ok", "surface_meshes": [mesh]}
+
+
 # ---------------------------------------------------------------------- live endpoint
 LIVE = {"session": None}
 
@@ -572,6 +777,9 @@ def process_scan(S, payload: dict) -> dict:
             "x": o["x"], "y": round(o["y"] + 0.15, 2), "z": o["z"],
         })
 
+    S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
+    surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
+
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
     last = sess.trajectory[-1] if sess.trajectory else [0, CAM_HEIGHT_M, 0]
@@ -613,6 +821,8 @@ def process_scan(S, payload: dict) -> dict:
             "scale_confidence": scale_confidence,
             "depth_confidence": "relative_assumed",  # C-09: MiDaS depth is relative, not independently metric
             "regularization_confidence": regularization_confidence,
+            "surface_confidence": surface_mesh["quality"]["confidence"],
+            "surface_triangle_count": surface_mesh["triangle_count"],
             "warnings": quality_warnings,
         },
         "gaussian_splats": {
@@ -622,7 +832,7 @@ def process_scan(S, payload: dict) -> dict:
             "scales": [0.032] * n_pts,
             "opacities": [0.96] * n_pts,
         },
-        "surface_meshes": [],
+        "surface_meshes": [surface_mesh],
         "obstacles": obstacles,
         "pois": pois,
     }

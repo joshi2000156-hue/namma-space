@@ -834,6 +834,10 @@ def process_scan_to_3d_scene(payload: dict) -> dict:
     return slam_core.process_scan(sys.modules[__name__], payload)
 
 
+def finalize_live_surface(payload: dict) -> dict:
+    return slam_core.finalize_live_surface(payload)
+
+
 class ReconstructionRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         msg = args[0] if args else ""
@@ -877,6 +881,15 @@ class ReconstructionRequestHandler(BaseHTTPRequestHandler):
                 raw = self.rfile.read(length)
                 payload = json.loads(raw.decode("utf-8"))
                 res = process_single_slam_frame(payload)
+                self._send_json(200, res)
+            except Exception as e:
+                self._send_json(500, {"status": "error", "message": str(e)})
+        elif self.path.startswith("/api/finalize-surface"):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                payload = json.loads(raw.decode("utf-8"))
+                res = finalize_live_surface(payload)
                 self._send_json(200, res)
             except Exception as e:
                 self._send_json(500, {"status": "error", "message": str(e)})

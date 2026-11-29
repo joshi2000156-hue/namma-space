@@ -23,6 +23,7 @@ const GRID_W = 64;
 const GRID_H = 48;
 const MAX_MAP_POINTS = 450000;
 const SCAN_TARGET_POINTS = 120000; // point count at which the scan progress bar reads 100%
+const API_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
 
 export class LiveGuidedScanner {
   constructor({ onComplete, onStatus }) {
@@ -934,8 +935,33 @@ export class LiveGuidedScanner {
       });
     }
 
+    let surfaceMeshes = [];
+    const qualityWarnings = [];
+    try {
+      this.onStatus('Reconstructing 3D surface mesh from fused scan points…');
+      const surfResp = await fetch(`${API_BASE}/api/finalize-surface`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positions, colors, voxel_size_m: 0.08 }),
+        signal: AbortSignal.timeout(12000)
+      });
+      if (surfResp.ok) {
+        const surfData = await surfResp.json();
+        if (Array.isArray(surfData.surface_meshes)) {
+          surfaceMeshes = surfData.surface_meshes;
+        }
+      } else {
+        qualityWarnings.push(`Surface meshing returned HTTP ${surfResp.status}; rendering point cloud only.`);
+      }
+    } catch {
+      qualityWarnings.push('Surface meshing backend unavailable; rendering point cloud only.');
+    }
+
     const sceneGraph = {
+      schema_version: 1,
       status: 'ok',
+      coordinate_system: 'right-handed',
+      units: 'meters',
       engine: 'NammaSpace-Live-RGBD-SLAM-v8',
       frames_processed: this.emitPassIndex,
       room_dimensions: {
@@ -948,7 +974,7 @@ export class LiveGuidedScanner {
         min_z: Number(this.minZ.toFixed(2)),
         max_z: Number(this.maxZ.toFixed(2)),
         angular_coverage_deg: Math.round(Math.min(360, Math.abs((this.camYaw * 180) / Math.PI) + 62)),
-        coverage_percent: 100
+        coverage_percent: Math.min(100, Math.round((this.distanceTravelled / 10.0) * 100))
       },
       slam_telemetry: {
         total_map_points: count,
@@ -960,6 +986,12 @@ export class LiveGuidedScanner {
           pitch: this.camPitch
         }
       },
+      quality: {
+        depth_confidence: 'relative_assumed',
+        surface_confidence: surfaceMeshes[0]?.quality?.confidence ?? null,
+        surface_triangle_count: surfaceMeshes[0]?.triangle_count ?? 0,
+        warnings: qualityWarnings
+      },
       gaussian_splats: {
         count: exportedCount,
         positions,
@@ -967,7 +999,7 @@ export class LiveGuidedScanner {
         scales,
         opacities
       },
-      surface_meshes: [],
+      surface_meshes: surfaceMeshes,
       obstacles: this.detectedObstacles,
       pois
     };
