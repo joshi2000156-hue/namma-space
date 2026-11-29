@@ -10,6 +10,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from scene_schema import validate_scene_graph, validate_surface_mesh
+from spatial_analysis import analyze_structure
 import server
 import slam_core
 
@@ -206,6 +207,31 @@ class TestSlamPipeline(unittest.TestCase):
         self.assertGreater(mesh["triangle_count"], 10)
         self.assertGreater(mesh["quality"]["surface_area_m2"], 0.1)
         self.assertEqual(mesh["quality"]["connected_components"], 1)
+
+    def test_spatial_analysis_read_only_and_detects_floor_wall(self):
+        rng = np.random.default_rng(123)
+        fx = rng.uniform(-1.0, 1.0, 400)
+        fz = rng.uniform(-1.0, 1.0, 400)
+        floor = np.column_stack([fx, np.zeros(400), fz])
+        wx = rng.uniform(-1.0, 1.0, 400)
+        wy = rng.uniform(0.3, 1.8, 400)
+        wall = np.column_stack([wx, wy, np.full(400, -1.0)])
+        pts = np.vstack([floor, wall])
+        mesh = slam_core.build_surface_mesh(pts, voxel_size=0.09)
+        pos_copy = pts.ravel().tolist()
+        sg = {
+            "status": "ok",
+            "gaussian_splats": {"count": len(pts), "positions": list(pos_copy), "colors": [0.5] * (len(pts) * 3)},
+            "surface_meshes": [mesh],
+            "obstacles": [],
+        }
+        report = analyze_structure(sg)
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue(report["read_only"])
+        classes = {c["classification"] for c in report["candidates"]}
+        self.assertIn("floor", classes)
+        self.assertIn("wall", classes)
+        self.assertEqual(sg["gaussian_splats"]["positions"], pos_copy)
 
 
 if __name__ == "__main__":

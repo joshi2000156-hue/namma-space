@@ -23,7 +23,7 @@ import {
 } from './indoorScene.js';
 import { ARNavigationController } from './arNavigation.js';
 import { LiveGuidedScanner } from './liveScanner.js';
-import { buildFinalized3DScene, disposeSceneGroup } from './semantic3DBuilder.js';
+import { buildFinalized3DScene, disposeSceneGroup, setSceneLayerVisibility } from './semantic3DBuilder.js';
 import { validateSceneGraph, isSceneUsable } from './types/sceneSchema.js';
 
 // --- Configurable API base URL (set VITE_API_BASE_URL env var for production backend) ---
@@ -420,6 +420,21 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
   }
 
   rebuildPoiVisuals();
+
+  // Expose read-only diagnostic/layer-toggle hook for reproducible visual comparison
+  if (typeof window !== 'undefined') {
+    window.__nammaDebug = {
+      setLayerVisibility: (opts) => setSceneLayerVisibility(currentModelGroup, opts),
+      getSceneSummary: () => ({
+        room_dimensions: sceneGraph.room_dimensions,
+        quality: sceneGraph.quality,
+        splat_count: splatCount,
+        mesh_count: (sceneGraph.surface_meshes || []).length,
+        mesh_triangles: (sceneGraph.surface_meshes || []).reduce((s, m) => s + (m.triangle_count || 0), 0),
+        experimental_spatial_analysis: sceneGraph.experimental_spatial_analysis || null
+      })
+    };
+  }
 
   const sampleNote = isSample ? ' (pre-built sample scene)' : '';
   showToast(

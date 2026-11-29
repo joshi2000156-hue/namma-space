@@ -208,7 +208,10 @@ export async function createReconstructedSurfaceMesh(sm, index = 0) {
     vertexColors: hasColors,
     roughness: 0.78,
     metalness: 0.05,
-    side: THREE.DoubleSide
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1
   });
 
   const mesh = new THREE.Mesh(geom, mat);

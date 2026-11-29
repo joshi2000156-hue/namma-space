@@ -27,8 +27,10 @@ import numpy as np
 
 try:
     from .scene_schema import SCHEMA_VERSION, validate_scene_graph
+    from .spatial_analysis import analyze_structure
 except ImportError:
     from scene_schema import SCHEMA_VERSION, validate_scene_graph
+    from spatial_analysis import analyze_structure
 
 HFOV_DEG = 62.0
 CAM_HEIGHT_M = 1.40
@@ -443,13 +445,13 @@ class SlamSession:
         return np.stack([pw[:, 0], self.cam_height_m - pw[:, 1], -pw[:, 2]], axis=1)
 
     def _points(self, Z, bgr_std):
-        # Remove depth discontinuities and grazing surfaces: these are what produce streaks/needles
+        # Remove steep depth discontinuities (streaks/needles) while preserving wall-floor continuity
         logz = np.log(Z)
         gy, gx = np.gradient(logz)
-        bad = (np.hypot(gx, gy) > 0.08).astype(np.uint8)
-        bad = cv2.dilate(bad, np.ones((3, 3), np.uint8)).astype(bool)
-        bad[:2, :] = bad[-2:, :] = True
-        bad[:, :2] = bad[:, -2:] = True
+        bad = (np.hypot(gx, gy) > 0.11).astype(np.uint8)
+        bad = cv2.dilate(bad, np.ones((2, 2), np.uint8)).astype(bool)
+        bad[:1, :] = bad[-1:, :] = True
+        bad[:, :1] = bad[:, -1:] = True
         keep = ~bad & (Z < self.z_far * 1.6)
 
         Xc = self.rays * Z[..., None]
@@ -740,6 +742,14 @@ def build_surface_mesh(
             if ix1 is not None and iz1 is not None and iyz is not None and ixy is not None:
                 _emit_quad_or_tri(ix1, iz1, iyz, ixy)
 
+        # Sloped horizontal/ramp planes (for grazing floors, stairs, and curved furniture)
+        if not xz_ok:
+            ixyz = voxel_map.get((x + 1, y + 1, z + 1))
+            if ixy is not None and iyz is not None and ixyz is not None:
+                _emit_quad_or_tri(i000, ixy, ixyz, iz1)
+            if ix1 is not None and ixy is not None and ixz is not None and iyz is not None:
+                _emit_quad_or_tri(i000, ixy, iyz, ix1)
+
     if len(tris) < 2:
         return _empty_surface_mesh(0.0, vs)
 
@@ -941,14 +951,15 @@ def process_scan(S, payload: dict) -> dict:
         if out is None:
             continue
 
-        # Keyframe selection: fuse only if first frame, moved >= 0.03m, or rotated >= 2.5 deg
+        # Keyframe selection: fuse if first frame, moved >= 0.02m, rotated >= 1.5 deg, or >= 3 frames elapsed
         conf = out["telemetry"].get("tracking_confidence", 1.0)
         pos_now = out["pos"]
         yaw_now = out["yaw"]
         is_kf = (
             last_kf_pos is None
-            or float(np.linalg.norm(pos_now - last_kf_pos)) >= 0.03
-            or abs(yaw_now - last_kf_yaw) >= math.radians(2.5)
+            or (idx % 3 == 0)
+            or float(np.linalg.norm(pos_now - last_kf_pos)) >= 0.02
+            or abs(yaw_now - last_kf_yaw) >= math.radians(1.5)
         )
         if is_kf and conf >= 0.30 and len(out["points"]) > 0:
             pts_all.append(out["points"])
@@ -1076,7 +1087,7 @@ def process_scan(S, payload: dict) -> dict:
         })
 
     S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
-    surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
+    surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.09)
 
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
@@ -1137,4 +1148,5 @@ def process_scan(S, payload: dict) -> dict:
     valid, errs = validate_scene_graph(scene_graph)
     if not valid:
         raise ValueError(f"Generated scene graph failed schema validation: {'; '.join(errs)}")
+    scene_graph["experimental_spatial_analysis"] = analyze_structure(scene_graph)
     return scene_graph
