@@ -461,21 +461,15 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
 
   const dims = sceneGraph.room_dimensions;
 
-  // Resize pathfinder to match reconstructed room dimensions (C-05 fix)
+  // Resize pathfinder in-place to match reconstructed room dimensions (preserving object identity)
   const padM = 2.0; // padding around room bounds
   const roomW = Math.max(5, (dims.max_x - dims.min_x) + padM * 2);
   const roomD = Math.max(5, (dims.max_z - dims.min_z) + padM * 2);
-  const newPathfinder = new IndoorPathfinder(roomW, roomD, 0.25);
-  // Transfer pathfinder reference (pathfinder is module-scoped, re-assign)
-  pathfinder.widthMeters = newPathfinder.widthMeters;
-  pathfinder.depthMeters = newPathfinder.depthMeters;
-  pathfinder.cellSize = newPathfinder.cellSize;
-  pathfinder.cols = newPathfinder.cols;
-  pathfinder.rows = newPathfinder.rows;
-  pathfinder.grid = newPathfinder.grid;
-  pathfinder.obstacles = [];
+  pathfinder.resetForDimensions(roomW, roomD, 0.25);
 
   const built = await buildFinalized3DScene(sceneGraph, scene, pathfinder);
+  syncManualObstaclesTo3D();
+  mapEditor?.setEnvKey(isSample ? 'sample' : 'reconstructed');
   currentModelGroup = built.rootGroup;
   interactableMeshes = built.interactableMeshes;
 
@@ -1118,7 +1112,11 @@ document.getElementById('btn-close-upload').addEventListener('click', () => uplo
 
 function restoreDefaultDigitalTwin() {
   scene.remove(currentModelGroup);
+  disposeSceneGroup(currentModelGroup);
+  pathfinder.resetForDimensions(36, 36, 0.25);
   const built = buildDefaultDigitalTwin(scene, pathfinder);
+  syncManualObstaclesTo3D();
+  mapEditor?.setEnvKey('sandbox');
   currentModelGroup = built.rootGroup;
   interactableMeshes = built.interactableMeshes;
   pois = structuredClone(DEFAULT_POIS);

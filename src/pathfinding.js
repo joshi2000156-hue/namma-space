@@ -124,6 +124,46 @@ export class IndoorPathfinder {
     this.redoStack = [];
   }
 
+  /**
+   * Reinitializes the pathfinder in-place for new room dimensions while
+   * preserving object identity for external references (e.g. MapEditor2D).
+   * Initializes all cells to UNKNOWN (2) so unobserved space is never assumed FREE.
+   */
+  resetForDimensions(widthMeters, depthMeters, cellSize = this.cellSize) {
+    if (!Number.isFinite(widthMeters) || widthMeters <= 0) {
+      throw new RangeError(`Invalid widthMeters: ${widthMeters}`);
+    }
+    if (!Number.isFinite(depthMeters) || depthMeters <= 0) {
+      throw new RangeError(`Invalid depthMeters: ${depthMeters}`);
+    }
+    if (!Number.isFinite(cellSize) || cellSize <= 0) {
+      throw new RangeError(`Invalid cellSize: ${cellSize}`);
+    }
+
+    this.widthMeters = widthMeters;
+    this.depthMeters = depthMeters;
+    this.cellSize = cellSize;
+    this.cols = Math.ceil(widthMeters / cellSize);
+    this.rows = Math.ceil(depthMeters / cellSize);
+
+    const len = this.cols * this.rows;
+    this.grid = new Uint8Array(len);
+    this.sourceGrid = new Uint8Array(len);
+    this.autoGrid = new Uint8Array(len);
+    this.autoSourceGrid = new Uint8Array(len);
+
+    this.grid.fill(CELL_STATE.UNKNOWN);
+    this.sourceGrid.fill(CELL_SOURCE.UNOBSERVED);
+    this.autoGrid.set(this.grid);
+    this.autoSourceGrid.set(this.sourceGrid);
+
+    this.autoObstacles = [];
+    this.manualObstacles = [];
+    this.undoStack = [];
+    this.redoStack = [];
+    return this;
+  }
+
   markAllUnknown() {
     this.grid.fill(CELL_STATE.UNKNOWN);
     this.sourceGrid.fill(CELL_SOURCE.UNOBSERVED);

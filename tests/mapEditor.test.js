@@ -109,3 +109,64 @@ test('LocalisationManager separates simulated position from sensor stream', () =
   assert.equal(loc.isRealTracking, true);
   assert.equal(loc.getStatusLabel(), 'Sensor Tracking');
 });
+
+test('Phase 2.5.1: resetForDimensions resizes all typed arrays, clears stale state, preserves identity & getter', () => {
+  const pf = new IndoorPathfinder(36, 36, 0.25);
+  const editorRef = pf; // simulates MapEditor2D holding reference
+
+  // Populate old room state
+  pf.addObstacleBox(-1, -1, 1, 1, 0.2, 'OldAuto');
+  pf.addManualObstacleRect(2, 2, 3, 3, 'OldManual');
+  pf.setCellStateWorld(0, 0, CELL_STATE.FREE, 0.3);
+  assert.ok(pf.undoStack.length > 0);
+  assert.equal(pf.obstacles.length, 2);
+
+  // Invalid dimensions rejected
+  assert.throws(() => pf.resetForDimensions(0, 5, 0.25), RangeError);
+  assert.throws(() => pf.resetForDimensions(5, -2, 0.25), RangeError);
+  assert.throws(() => pf.resetForDimensions(5, 5, NaN), RangeError);
+
+  // A. Dimension changes
+  pf.resetForDimensions(6.4, 5.2, 0.25);
+  const expectedCols = Math.ceil(6.4 / 0.25);
+  const expectedRows = Math.ceil(5.2 / 0.25);
+  const expectedLen = expectedCols * expectedRows;
+
+  assert.equal(pf.cols, expectedCols);
+  assert.equal(pf.rows, expectedRows);
+  assert.equal(pf.grid.length, expectedLen);
+  assert.equal(pf.sourceGrid.length, expectedLen);
+  assert.equal(pf.autoGrid.length, expectedLen);
+  assert.equal(pf.autoSourceGrid.length, expectedLen);
+
+  // B. New-room state is UNKNOWN and stale history/obstacles cleared
+  assert.equal(pf.autoObstacles.length, 0);
+  assert.equal(pf.manualObstacles.length, 0);
+  assert.equal(pf.obstacles.length, 0);
+  assert.equal(pf.undoStack.length, 0);
+  assert.equal(pf.redoStack.length, 0);
+  assert.ok(pf.grid.every((v) => v === CELL_STATE.UNKNOWN));
+
+  // D. Object identity preserved
+  assert.strictEqual(editorRef, pf);
+  assert.equal(editorRef.cols, expectedCols);
+
+  // C. Post-resize operations work cleanly
+  pf.markAllUnknown();
+  pf.markObservedFloorFromPoints([0, 0, 0, 0.01, 0.01, 0.01], 0.0, 0.24, 2);
+  assert.equal(pf.isWorldPointWalkable(0, 0), true);
+  assert.equal(pf.addObstacleBox(1.0, 1.0, 1.4, 1.4, 0.1, 'Chair'), true);
+  assert.ok(pf.addManualObstacleRect(-1.5, -1.5, -1.0, -1.0, 'Table'));
+  pf.snapshotAutoLayer();
+  const exported = pf.exportMapState();
+  assert.equal(pf.importMapState(exported), true);
+  pf.resetToAutomaticMap();
+  assert.equal(pf.manualObstacles.length, 0);
+
+  // E. Getter integrity: combines auto + manual and rejects direct assignment
+  pf.addManualObstacleRect(-1.5, -1.5, -1.0, -1.0, 'Table2');
+  assert.equal(pf.obstacles.length, pf.autoObstacles.length + pf.manualObstacles.length);
+  assert.throws(() => {
+    pf.obstacles = [];
+  }, TypeError);
+});
