@@ -25,6 +25,8 @@ import { ARNavigationController } from './arNavigation.js';
 import { LiveGuidedScanner } from './liveScanner.js';
 import { buildFinalized3DScene, disposeSceneGroup, setSceneLayerVisibility } from './semantic3DBuilder.js';
 import { validateSceneGraph, isSceneUsable } from './types/sceneSchema.js';
+import { MapEditor2D } from './mapEditor.js';
+import { LocalisationManager } from './localisation.js';
 
 // --- Configurable API base URL (set VITE_API_BASE_URL env var for production backend) ---
 const API_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
@@ -300,15 +302,18 @@ scene.add(pathVisualGroup);
 let pathCurve = null;
 const chevronMeshes = [];
 
-function clearNavigationPath() {
-  activePoi = null;
+function clearNavigationPath({ keepActivePoi = false } = {}) {
+  if (!keepActivePoi) activePoi = null;
   currentPathPoints = [];
   pathCurve = null;
   isAutoWalking = false;
   chevronMeshes.length = 0;
 
   while (pathVisualGroup.children.length > 0) {
-    pathVisualGroup.remove(pathVisualGroup.children[0]);
+    const c = pathVisualGroup.children[0];
+    if (c.geometry) c.geometry.dispose();
+    if (c.material) c.material.dispose();
+    pathVisualGroup.remove(c);
   }
 
   document.getElementById('nav-status-card').classList.add('hidden');
@@ -327,6 +332,7 @@ function navigateToPoi(poiId) {
   });
   const waypoints = routeRes.waypoints;
   if (routeRes.status !== 'ok' || waypoints.length < 2) {
+    clearNavigationPath({ keepActivePoi: true });
     showToast(`⚠️ ${routeRes.reason || 'Could not compute an obstacle-free path to this POI.'}`);
     return;
   }
@@ -334,12 +340,27 @@ function navigateToPoi(poiId) {
   currentPathPoints = waypoints;
 
   while (pathVisualGroup.children.length > 0) {
-    pathVisualGroup.remove(pathVisualGroup.children[0]);
+    const c = pathVisualGroup.children[0];
+    if (c.geometry) c.geometry.dispose();
+    if (c.material) c.material.dispose();
+    pathVisualGroup.remove(c);
   }
   chevronMeshes.length = 0;
 
   const vecPoints = waypoints.map((pt) => new THREE.Vector3(pt.x, 0.08, pt.z));
-  pathCurve = new THREE.CatmullRomCurve3(vecPoints, false, 'catmullrom', 0.25);
+  const candidateCurve = new THREE.CatmullRomCurve3(vecPoints, false, 'catmullrom', 0.25);
+  const sampledPts = candidateCurve.getPoints(Math.max(16, waypoints.length * 6)).map((v) => ({ x: v.x, z: v.z }));
+  const safeCheck = pathfinder.validateCurveOrFallback(waypoints, sampledPts, { allowUnknown: allowUnknownPaths });
+
+  if (safeCheck.usedFallbackPolyline) {
+    const polyPath = new THREE.CurvePath();
+    for (let i = 0; i < vecPoints.length - 1; i++) {
+      polyPath.add(new THREE.LineCurve3(vecPoints[i], vecPoints[i + 1]));
+    }
+    pathCurve = polyPath;
+  } else {
+    pathCurve = candidateCurve;
+  }
 
   const curveLength = pathCurve.getLength();
   const tubeGeo = new THREE.TubeGeometry(
@@ -1352,7 +1373,7 @@ function drawMinimap() {
   minimapCtx.lineWidth = 1.5;
   minimapCtx.stroke();
 
-  coordsLabel.textContent = `X: ${playerPos.x.toFixed(1)}m, Z: ${playerPos.z.toFixed(1)}m`;
+  coordsLabel.textContent = `${localisation.getStatusLabel()} • X: ${playerPos.x.toFixed(1)}m, Z: ${playerPos.z.toFixed(1)}m`;
 }
 
 // --- 18. Toast Helper ---
@@ -1548,6 +1569,47 @@ document.querySelector('.dpad-stop')?.addEventListener('click', () => {
   isAutoWalking = false;
   moveKeys.forward = moveKeys.backward = moveKeys.left = moveKeys.right = false;
   showToast('⏹️ Movement stopped');
+});
+
+// --- 21. Phase 2.5 Dedicated 2D Map Editor, 3D Obstacle Sync & Localisation ---
+const localisation = new LocalisationManager({ x: playerPos.x, y: playerPos.y, z: playerPos.z });
+const manualObstacles3DGroup = new THREE.Group();
+manualObstacles3DGroup.name = 'ManualObstacles3D';
+scene.add(manualObstacles3DGroup);
+
+function syncManualObstaclesTo3D() {
+  while (manualObstacles3DGroup.children.length > 0) {
+    const ch = manualObstacles3DGroup.children[0];
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) ch.material.dispose();
+    manualObstacles3DGroup.remove(ch);
+  }
+  for (const obs of pathfinder.manualObstacles || []) {
+    const w = Math.max(0.2, obs.maxX - obs.minX);
+    const d = Math.max(0.2, obs.maxZ - obs.minZ);
+    const h = 1.2;
+    const box = new THREE.Mesh(
+      new THREE.BoxGeometry(w, h, d),
+      new THREE.MeshStandardMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.45, roughness: 0.6 })
+    );
+    box.position.set((obs.minX + obs.maxX) / 2, h / 2, (obs.minZ + obs.maxZ) / 2);
+    manualObstacles3DGroup.add(box);
+  }
+}
+
+const mapEditor = new MapEditor2D({
+  pathfinder,
+  getPois: () => pois,
+  onSelectPoi: (poiId) => navigateToPoi(poiId),
+  onMapChanged: () => {
+    syncManualObstaclesTo3D();
+    if (activePoi) navigateToPoi(activePoi.id);
+  },
+  onStatus: (msg) => showToast(msg)
+});
+
+document.getElementById('btn-open-map-editor')?.addEventListener('click', () => {
+  mapEditor.open();
 });
 
 rebuildPoiVisuals();

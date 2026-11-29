@@ -14,6 +14,18 @@ export const CELL_STATE = {
   UNKNOWN: 2
 };
 
+export const CELL_SOURCE = {
+  UNOBSERVED: 0,
+  FLOOR_WEAK: 1,
+  FLOOR_STRONG: 2,
+  TRAJECTORY_HINT: 3,
+  AUTO_OBSTACLE: 4,
+  MANUAL_FREE: 5,
+  MANUAL_BLOCKED: 6
+};
+
+export const MAP_SCHEMA_VERSION = 1;
+
 class MinHeap {
   constructor(scoreFn) {
     this.data = [];
@@ -87,45 +99,85 @@ export class IndoorPathfinder {
 
     // 0 = FREE, 1 = OCCUPIED, 2 = UNKNOWN
     this.grid = new Uint8Array(this.cols * this.rows);
-    this.obstacles = [];
-    this.manualEdits = [];
+    this.sourceGrid = new Uint8Array(this.cols * this.rows);
+    this.autoGrid = new Uint8Array(this.cols * this.rows);
+    this.autoSourceGrid = new Uint8Array(this.cols * this.rows);
+
+    this.autoObstacles = [];
+    this.manualObstacles = [];
     this.undoStack = [];
+    this.redoStack = [];
+  }
+
+  get obstacles() {
+    return [...this.autoObstacles, ...this.manualObstacles];
   }
 
   clearObstacles() {
     this.grid.fill(CELL_STATE.FREE);
-    this.obstacles = [];
-    this.manualEdits = [];
+    this.sourceGrid.fill(CELL_SOURCE.FLOOR_STRONG);
+    this.autoGrid.set(this.grid);
+    this.autoSourceGrid.set(this.sourceGrid);
+    this.autoObstacles = [];
+    this.manualObstacles = [];
     this.undoStack = [];
+    this.redoStack = [];
   }
 
   markAllUnknown() {
     this.grid.fill(CELL_STATE.UNKNOWN);
+    this.sourceGrid.fill(CELL_SOURCE.UNOBSERVED);
+    this.autoGrid.set(this.grid);
+    this.autoSourceGrid.set(this.sourceGrid);
+  }
+
+  snapshotAutoLayer() {
+    this.autoGrid.set(this.grid);
+    this.autoSourceGrid.set(this.sourceGrid);
+  }
+
+  resetToAutomaticMap() {
+    this.grid.set(this.autoGrid);
+    this.sourceGrid.set(this.autoSourceGrid);
+    this.manualObstacles = [];
+    this.undoStack = [];
+    this.redoStack = [];
   }
 
   /**
    * Populates FREE floor cells from observed 3D points near the floor plane.
-   * Unobserved cells remain UNKNOWN (2) rather than being marked FREE.
+   * Requires >= minDensity points per cell (or upward normal if provided) so
+   * single outlier points cannot fabricate walkable floor.
    */
-  markObservedFloorFromPoints(positionsFlat, floorY = 0.0, toleranceM = 0.24) {
+  markObservedFloorFromPoints(positionsFlat, floorY = 0.0, toleranceM = 0.24, minDensity = 2, normalsFlat = null) {
     if (!positionsFlat || positionsFlat.length < 3) return 0;
-    const newlyFree = [];
+    const cellCounts = new Uint16Array(this.cols * this.rows);
+    const hasNormals = normalsFlat && normalsFlat.length === positionsFlat.length;
+
     for (let i = 0; i < positionsFlat.length; i += 3) {
       const x = positionsFlat[i];
       const y = positionsFlat[i + 1];
       const z = positionsFlat[i + 2];
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
-      if (Math.abs(y - floorY) <= toleranceM) {
-        const g = this.worldToGrid(x, z);
-        if (!g.outOfBounds) {
-          const idx = g.row * this.cols + g.col;
-          if (this.grid[idx] === CELL_STATE.UNKNOWN) {
-            this.grid[idx] = CELL_STATE.FREE;
-            newlyFree.push(g);
-          }
-        }
+      if (Math.abs(y - floorY) > toleranceM) continue;
+      if (hasNormals && Math.abs(normalsFlat[i + 1]) < 0.70) continue;
+
+      const g = this.worldToGrid(x, z);
+      if (!g.outOfBounds) {
+        const idx = g.row * this.cols + g.col;
+        if (cellCounts[idx] < 65535) cellCounts[idx]++;
       }
     }
+
+    const newlyFree = [];
+    for (let idx = 0; idx < cellCounts.length; idx++) {
+      if (cellCounts[idx] >= minDensity && this.grid[idx] === CELL_STATE.UNKNOWN) {
+        this.grid[idx] = CELL_STATE.FREE;
+        this.sourceGrid[idx] = CELL_SOURCE.FLOOR_STRONG;
+        newlyFree.push({ col: idx % this.cols, row: Math.floor(idx / this.cols) });
+      }
+    }
+
     // 1-cell morphological closing for minor sub-cell floor gaps without bridging large voids
     for (const { col, row } of newlyFree) {
       for (let dr = -1; dr <= 1; dr++) {
@@ -136,24 +188,29 @@ export class IndoorPathfinder {
             const nIdx = nr * this.cols + nc;
             if (this.grid[nIdx] === CELL_STATE.UNKNOWN) {
               this.grid[nIdx] = CELL_STATE.FREE;
+              this.sourceGrid[nIdx] = CELL_SOURCE.FLOOR_WEAK;
             }
           }
         }
       }
     }
+
+    this.snapshotAutoLayer();
     return newlyFree.length;
   }
 
   /**
    * Manual map correction: mark a circular world region as FREE (0) or OCCUPIED (1).
-   * Stores undo snapshot separately from auto-detected geometry.
+   * Supports full Undo and Redo.
    */
   setCellStateWorld(x, z, state, radiusM = 0.35) {
     const center = this.worldToGrid(x, z);
     if (center.outOfBounds) return false;
 
     const rCells = Math.max(0, Math.round(radiusM / this.cellSize));
-    const snapshot = [];
+    const newSource = state === CELL_STATE.FREE ? CELL_SOURCE.MANUAL_FREE : CELL_SOURCE.MANUAL_BLOCKED;
+    const changes = [];
+
     for (let dr = -rCells; dr <= rCells; dr++) {
       for (let dc = -rCells; dc <= rCells; dc++) {
         if (dc * dc + dr * dr > rCells * rCells + 0.5) continue;
@@ -161,27 +218,168 @@ export class IndoorPathfinder {
         const r = center.row + dr;
         if (c < 0 || c >= this.cols || r < 0 || r >= this.rows) continue;
         const idx = r * this.cols + c;
-        if (this.grid[idx] !== state) {
-          snapshot.push({ idx, prev: this.grid[idx] });
+        if (this.grid[idx] !== state || this.sourceGrid[idx] !== newSource) {
+          changes.push({
+            idx,
+            prevState: this.grid[idx],
+            prevSource: this.sourceGrid[idx],
+            nextState: state,
+            nextSource: newSource
+          });
           this.grid[idx] = state;
+          this.sourceGrid[idx] = newSource;
         }
       }
     }
-    if (snapshot.length > 0) {
-      this.undoStack.push(snapshot);
-      this.manualEdits.push({ x, z, state, radiusM });
+
+    if (changes.length > 0) {
+      this.undoStack.push({ type: 'cells', changes });
+      this.redoStack = [];
       return true;
     }
     return false;
   }
 
-  undoLastEdit() {
-    const snapshot = this.undoStack.pop();
-    if (!snapshot) return false;
-    for (const { idx, prev } of snapshot) {
-      this.grid[idx] = prev;
+  /**
+   * Adds a manual rectangular obstacle with full Undo/Redo support.
+   */
+  addManualObstacleRect(minX, minZ, maxX, maxZ, label = 'Manual Obstacle', inflateMeters = 0.15) {
+    const x0 = Math.min(minX, maxX);
+    const x1 = Math.max(minX, maxX);
+    const z0 = Math.min(minZ, maxZ);
+    const z1 = Math.max(minZ, maxZ);
+
+    const g0 = this.worldToGrid(x0, z0);
+    const g1 = this.worldToGrid(x1, z1);
+    if (g0.outOfBounds && g1.outOfBounds) return null;
+
+    const obs = {
+      id: `manual-obs-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      minX: x0,
+      minZ: z0,
+      maxX: x1,
+      maxZ: z1,
+      inflateMeters,
+      label,
+      source: 'manual'
+    };
+
+    const changes = this._applyObstacleCells(obs, CELL_STATE.OCCUPIED, CELL_SOURCE.MANUAL_BLOCKED);
+    this.manualObstacles.push(obs);
+    this.undoStack.push({ type: 'add_obs', obs, changes });
+    this.redoStack = [];
+    return obs;
+  }
+
+  removeManualObstacle(obsId) {
+    const idx = this.manualObstacles.findIndex((o) => o.id === obsId);
+    if (idx === -1) return false;
+    const obs = this.manualObstacles[idx];
+    this.manualObstacles.splice(idx, 1);
+
+    // Restore underlying autoGrid cells inside this obstacle's footprint
+    const changes = [];
+    const start = this.worldToGrid(obs.minX - (obs.inflateMeters || 0), obs.minZ - (obs.inflateMeters || 0));
+    const end = this.worldToGrid(obs.maxX + (obs.inflateMeters || 0), obs.maxZ + (obs.inflateMeters || 0));
+    for (let r = start.row; r <= end.row; r++) {
+      for (let c = start.col; c <= end.col; c++) {
+        const ci = r * this.cols + c;
+        changes.push({
+          idx: ci,
+          prevState: this.grid[ci],
+          prevSource: this.sourceGrid[ci],
+          nextState: this.autoGrid[ci],
+          nextSource: this.autoSourceGrid[ci]
+        });
+        this.grid[ci] = this.autoGrid[ci];
+        this.sourceGrid[ci] = this.autoSourceGrid[ci];
+      }
     }
-    this.manualEdits.pop();
+    this.undoStack.push({ type: 'del_obs', obs, changes });
+    this.redoStack = [];
+    return true;
+  }
+
+  _applyObstacleCells(obs, state, source) {
+    const inf = obs.inflateMeters || 0;
+    const start = this.worldToGrid(obs.minX - inf, obs.minZ - inf);
+    const end = this.worldToGrid(obs.maxX + inf, obs.maxZ + inf);
+    const changes = [];
+    for (let r = start.row; r <= end.row; r++) {
+      for (let c = start.col; c <= end.col; c++) {
+        const ci = r * this.cols + c;
+        changes.push({
+          idx: ci,
+          prevState: this.grid[ci],
+          prevSource: this.sourceGrid[ci],
+          nextState: state,
+          nextSource: source
+        });
+        this.grid[ci] = state;
+        this.sourceGrid[ci] = source;
+      }
+    }
+    return changes;
+  }
+
+  undoLastEdit() {
+    const action = this.undoStack.pop();
+    if (!action) return false;
+
+    for (const ch of action.changes) {
+      this.grid[ch.idx] = ch.prevState;
+      this.sourceGrid[ch.idx] = ch.prevSource;
+    }
+    if (action.type === 'add_obs') {
+      this.manualObstacles = this.manualObstacles.filter((o) => o.id !== action.obs.id);
+    } else if (action.type === 'del_obs') {
+      this.manualObstacles.push(action.obs);
+    }
+    this.redoStack.push(action);
+    return true;
+  }
+
+  redoLastEdit() {
+    const action = this.redoStack.pop();
+    if (!action) return false;
+
+    for (const ch of action.changes) {
+      this.grid[ch.idx] = ch.nextState;
+      this.sourceGrid[ch.idx] = ch.nextSource;
+    }
+    if (action.type === 'add_obs') {
+      this.manualObstacles.push(action.obs);
+    } else if (action.type === 'del_obs') {
+      this.manualObstacles = this.manualObstacles.filter((o) => o.id !== action.obs.id);
+    }
+    this.undoStack.push(action);
+    return true;
+  }
+
+  exportMapState() {
+    return {
+      schema_version: MAP_SCHEMA_VERSION,
+      coordinate_system: 'right-handed',
+      units: 'meters',
+      widthMeters: this.widthMeters,
+      depthMeters: this.depthMeters,
+      cellSize: this.cellSize,
+      cols: this.cols,
+      rows: this.rows,
+      grid: Array.from(this.grid),
+      sourceGrid: Array.from(this.sourceGrid),
+      manualObstacles: structuredClone(this.manualObstacles)
+    };
+  }
+
+  importMapState(data) {
+    if (!data || data.schema_version !== MAP_SCHEMA_VERSION) return false;
+    if (!Array.isArray(data.grid) || data.grid.length !== this.cols * this.rows) return false;
+    this.grid.set(data.grid);
+    if (Array.isArray(data.sourceGrid) && data.sourceGrid.length === this.cols * this.rows) {
+      this.sourceGrid.set(data.sourceGrid);
+    }
+    this.manualObstacles = Array.isArray(data.manualObstacles) ? structuredClone(data.manualObstacles) : [];
     return true;
   }
 
@@ -211,19 +409,30 @@ export class IndoorPathfinder {
 
   /**
    * Register an axis-aligned bounding box obstacle (wall, sofa, desk, pillar)
-   * with safety inflation radius so walking paths keep a comfortable clearance.
+   * with safety inflation radius. Rejects boxes completely outside map bounds.
    */
   addObstacleBox(minX, minZ, maxX, maxZ, inflateMeters = 0.32, label = 'Obstacle') {
-    this.obstacles.push({ minX, minZ, maxX, maxZ, label });
+    const halfW = this.widthMeters / 2;
+    const halfD = this.depthMeters / 2;
+    if (maxX + inflateMeters < -halfW || minX - inflateMeters > halfW ||
+        maxZ + inflateMeters < -halfD || minZ - inflateMeters > halfD) {
+      return false;
+    }
+
+    this.autoObstacles.push({ minX, minZ, maxX, maxZ, label, source: 'auto' });
 
     const start = this.worldToGrid(minX - inflateMeters, minZ - inflateMeters);
     const end = this.worldToGrid(maxX + inflateMeters, maxZ + inflateMeters);
 
     for (let r = start.row; r <= end.row; r++) {
       for (let c = start.col; c <= end.col; c++) {
-        this.grid[r * this.cols + c] = CELL_STATE.OCCUPIED;
+        const ci = r * this.cols + c;
+        this.grid[ci] = CELL_STATE.OCCUPIED;
+        this.sourceGrid[ci] = CELL_SOURCE.AUTO_OBSTACLE;
       }
     }
+    this.snapshotAutoLayer();
+    return true;
   }
 
   isWalkable(col, row, allowUnknown = false) {
@@ -239,27 +448,103 @@ export class IndoorPathfinder {
   }
 
   /**
-   * If start or target lies inside an inflated furniture/wall cell,
-   * snap to the nearest walkable cell using Breadth-First Search.
+   * True Euclidean-nearest walkable cell search around (col, row).
    * Returns null if no walkable cell is found within maxRadius cells.
    */
   findNearestWalkableCell(col, row, allowUnknown = false) {
     if (this.isWalkable(col, row, allowUnknown)) return { col, row };
 
     const maxRadius = 25;
+    let best = null;
+    let bestD2 = Infinity;
+
     for (let radius = 1; radius <= maxRadius; radius++) {
+      if (best && radius * radius > bestD2) break;
       for (let dr = -radius; dr <= radius; dr++) {
         for (let dc = -radius; dc <= radius; dc++) {
           if (Math.abs(dr) !== radius && Math.abs(dc) !== radius) continue;
           const nc = col + dc;
           const nr = row + dr;
           if (this.isWalkable(nc, nr, allowUnknown)) {
-            return { col: nc, row: nr };
+            const d2 = dc * dc + dr * dr;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              best = { col: nc, row: nr };
+            }
           }
         }
       }
     }
-    return null;
+    return best;
+  }
+
+  /**
+   * Validates any polyline or sampled curve against occupancy grid & bounds.
+   */
+  validateRoute(waypoints, { allowUnknown = false } = {}) {
+    if (!Array.isArray(waypoints) || waypoints.length < 2) {
+      return {
+        valid: false,
+        intersectsOccupied: false,
+        intersectsUnknown: false,
+        outOfBounds: false,
+        usesManualSpace: false,
+        totalLengthM: 0,
+        waypointCount: waypoints ? waypoints.length : 0
+      };
+    }
+
+    let intersectsOccupied = false;
+    let intersectsUnknown = false;
+    let outOfBounds = false;
+    let usesManualSpace = false;
+    let totalLengthM = 0;
+
+    const sampleStep = Math.max(0.05, this.cellSize * 0.25);
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const segLen = Math.hypot(b.x - a.x, b.z - a.z);
+      totalLengthM += segLen;
+      const steps = Math.max(1, Math.ceil(segLen / sampleStep));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const wx = a.x + (b.x - a.x) * t;
+        const wz = a.z + (b.z - a.z) * t;
+        const g = this.worldToGrid(wx, wz);
+        if (g.outOfBounds) {
+          outOfBounds = true;
+          continue;
+        }
+        const ci = g.row * this.cols + g.col;
+        const st = this.grid[ci];
+        if (st === CELL_STATE.OCCUPIED) intersectsOccupied = true;
+        if (st === CELL_STATE.UNKNOWN && !allowUnknown) intersectsUnknown = true;
+        if (this.sourceGrid[ci] === CELL_SOURCE.MANUAL_FREE) usesManualSpace = true;
+      }
+    }
+
+    return {
+      valid: !intersectsOccupied && !intersectsUnknown && !outOfBounds,
+      intersectsOccupied,
+      intersectsUnknown,
+      outOfBounds,
+      usesManualSpace,
+      totalLengthM: Number(totalLengthM.toFixed(2)),
+      waypointCount: waypoints.length
+    };
+  }
+
+  /**
+   * Validates a smoothed curve against occupancy; falls back to safe polyline if invalid.
+   */
+  validateCurveOrFallback(safePolyline, sampledCurvePoints, opts = {}) {
+    const check = this.validateRoute(sampledCurvePoints, opts);
+    if (check.valid) {
+      return { points: sampledCurvePoints, usedFallbackPolyline: false, validation: check };
+    }
+    const polyCheck = this.validateRoute(safePolyline, opts);
+    return { points: safePolyline, usedFallbackPolyline: true, validation: polyCheck };
   }
 
   /**
@@ -278,7 +563,6 @@ export class IndoorPathfinder {
 
     const endRawState = this.grid[rawEnd.row * this.cols + rawEnd.col];
     if (!allowUnknown && endRawState === CELL_STATE.UNKNOWN) {
-      // Check if an adjacent free cell exists within 2 cells (0.5m) before rejecting as unknown
       const nearEnd = this.findNearestWalkableCell(rawEnd.col, rawEnd.row, false);
       if (!nearEnd || Math.hypot(nearEnd.col - rawEnd.col, nearEnd.row - rawEnd.row) > 3) {
         return { status: 'unknown_target', waypoints: [], reason: 'Destination lies in unmapped (UNKNOWN) space.' };
@@ -306,7 +590,6 @@ export class IndoorPathfinder {
     const fScore = new Float32Array(totalCells).fill(Infinity);
     const cameFrom = new Int32Array(totalCells).fill(-1);
     const closed = new Uint8Array(totalCells);
-    const inOpen = new Uint8Array(totalCells);
 
     const idx = (c, r) => r * this.cols + c;
     const startIdx = idx(start.col, start.row);
@@ -321,9 +604,8 @@ export class IndoorPathfinder {
     gScore[startIdx] = 0;
     fScore[startIdx] = heuristic(start.col, start.row, end.col, end.row);
 
-    const openHeap = new MinHeap((cellIdx) => fScore[cellIdx]);
-    openHeap.push(startIdx);
-    inOpen[startIdx] = 1;
+    const openHeap = new MinHeap((item) => item.f);
+    openHeap.push({ cell: startIdx, f: fScore[startIdx] });
 
     const dirs = [
       [1, 0, 1],
@@ -338,14 +620,13 @@ export class IndoorPathfinder {
 
     let found = false;
     while (openHeap.size > 0) {
-      const current = openHeap.pop();
-      inOpen[current] = 0;
+      const { cell: current, f: poppedF } = openHeap.pop();
+      if (closed[current] || poppedF > fScore[current] + 1e-6) continue;
 
       if (current === endIdx) {
         found = true;
         break;
       }
-      if (closed[current]) continue;
       closed[current] = 1;
 
       const curRow = Math.floor(current / this.cols);
@@ -356,7 +637,6 @@ export class IndoorPathfinder {
         const nr = curRow + dr;
 
         if (!this.isWalkable(nc, nr, allowUnknown)) continue;
-        // Prevent diagonal corner cutting across obstacles or unknown cells
         if (dc !== 0 && dr !== 0) {
           if (!this.isWalkable(curCol + dc, curRow, allowUnknown) || !this.isWalkable(curCol, curRow + dr, allowUnknown)) {
             continue;
@@ -371,12 +651,7 @@ export class IndoorPathfinder {
           cameFrom[nIdx] = current;
           gScore[nIdx] = tentativeG;
           fScore[nIdx] = tentativeG + heuristic(nc, nr, end.col, end.row);
-          if (!inOpen[nIdx]) {
-            openHeap.push(nIdx);
-            inOpen[nIdx] = 1;
-          } else {
-            openHeap.push(nIdx);
-          }
+          openHeap.push({ cell: nIdx, f: fScore[nIdx] });
         }
       }
     }
@@ -401,12 +676,16 @@ export class IndoorPathfinder {
       const w = this.gridToWorld(c.col, c.row);
       return { x: w.x, y: 0.06, z: w.z };
     });
-    let distanceM = 0;
-    for (let i = 1; i < waypoints.length; i++) {
-      distanceM += Math.hypot(waypoints[i].x - waypoints[i - 1].x, waypoints[i].z - waypoints[i - 1].z);
-    }
+    const validation = this.validateRoute(waypoints, { allowUnknown });
 
-    return { status: 'ok', waypoints, distanceM, reason: 'Route found.' };
+    return {
+      status: 'ok',
+      waypoints,
+      distanceM: validation.totalLengthM,
+      usesManualSpace: validation.usesManualSpace,
+      validation,
+      reason: 'Route found.'
+    };
   }
 
   /**
@@ -441,7 +720,7 @@ export class IndoorPathfinder {
     const dx = cellB.col - cellA.col;
     const dy = cellB.row - cellA.row;
     const dist = Math.hypot(dx, dy);
-    const steps = Math.ceil(dist * 3);
+    const steps = Math.ceil(dist * 4);
 
     for (let i = 0; i <= steps; i++) {
       const t = steps === 0 ? 0 : i / steps;

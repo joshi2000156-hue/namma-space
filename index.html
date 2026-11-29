@@ -87,6 +87,8 @@
     <button type="button" id="btn-cam-fit" class="tb-btn" title="Fit Camera to Model">Fit</button>
     <button type="button" id="btn-cam-top" class="tb-btn" title="Top-Down View">Top</button>
     <button type="button" id="btn-cam-reset" class="tb-btn" title="Reset Camera">Reset</button>
+    <span class="tb-sep"></span>
+    <button type="button" id="btn-open-map-editor" class="tb-btn" title="Open 2D Top-Down Spatial Map Editor">2D Editor</button>
   </div>
 
   <!-- Left Sidebar: POIs & Active Navigation Status -->
@@ -324,6 +326,49 @@
         <button type="button" id="btn-open-load-glb" class="btn btn-secondary">📂 Load .GLB/.PLY</button>
         <button type="button" id="btn-restore-default-from-vid" class="btn btn-ghost">Restore Demo Floor</button>
         <button type="button" id="btn-close-video-recon" class="btn btn-secondary">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Dedicated 2D Top-Down Spatial Map Editor -->
+  <dialog id="map-editor-dialog" closedby="any" aria-labelledby="map-editor-title" class="modal-dialog modal-wide map-editor-dialog">
+    <div class="modal-body map-editor-body">
+      <div class="me-header">
+        <div>
+          <h2 id="map-editor-title">🗺️ 2D Spatial Map Editor</h2>
+          <p class="modal-desc">Paint walkable space, add/remove obstacles, or inspect POIs. Manual edits override automatic detection without modifying the 3D scan.</p>
+        </div>
+        <button type="button" id="btn-close-map-editor" class="btn btn-secondary btn-xs">Done</button>
+      </div>
+
+      <div class="me-toolbar">
+        <button type="button" class="me-tool-btn tb-btn active" data-tool="select">✋ Select / Pan</button>
+        <button type="button" class="me-tool-btn tb-btn" data-tool="free">✓ Free Brush</button>
+        <button type="button" class="me-tool-btn tb-btn" data-tool="block">✕ Block Brush</button>
+        <button type="button" class="me-tool-btn tb-btn" data-tool="rect">▭ Add Obstacle</button>
+        <button type="button" class="me-tool-btn tb-btn" data-tool="del_obs">🗑️ Del Obstacle</button>
+        <label class="me-brush-ctl">
+          Brush: <input type="range" id="me-brush-radius" min="0.2" max="0.8" step="0.05" value="0.35" />
+          <span id="me-brush-val">0.35m</span>
+        </label>
+      </div>
+
+      <div class="me-canvas-wrap">
+        <canvas id="map-editor-canvas" width="760" height="440"></canvas>
+      </div>
+
+      <div class="me-footer">
+        <div class="me-footer-left">
+          <button type="button" id="me-btn-undo" class="btn btn-secondary btn-xs">↶ Undo</button>
+          <button type="button" id="me-btn-redo" class="btn btn-secondary btn-xs">↷ Redo</button>
+          <button type="button" id="me-btn-reset" class="btn btn-ghost btn-xs">🔄 Reset Auto</button>
+        </div>
+        <div class="me-footer-right">
+          <button type="button" id="me-btn-save" class="btn btn-primary btn-xs">💾 Save</button>
+          <button type="button" id="me-btn-export" class="btn btn-secondary btn-xs">📤 Export</button>
+          <button type="button" id="me-btn-import" class="btn btn-secondary btn-xs">📥 Import</button>
+          <input type="file" id="me-import-file" accept=".json,application/json" hidden />
+        </div>
       </div>
     </div>
   </dialog>

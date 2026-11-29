@@ -355,15 +355,23 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   let floorCellsMarked = 0;
   if (typeof pathfinder.markObservedFloorFromPoints === 'function') {
     if (sceneGraph.gaussian_splats?.positions?.length >= 3) {
-      floorCellsMarked += pathfinder.markObservedFloorFromPoints(sceneGraph.gaussian_splats.positions, 0.0, 0.26);
+      floorCellsMarked += pathfinder.markObservedFloorFromPoints(
+        sceneGraph.gaussian_splats.positions,
+        0.0,
+        0.24,
+        2
+      );
     }
-    // Trajectory points projected onto floor plane also represent observed walkable space
-    if (Array.isArray(sceneGraph.slam_telemetry?.trajectory)) {
-      for (const pt of sceneGraph.slam_telemetry.trajectory) {
-        if (Array.isArray(pt) && pt.length >= 3) {
-          floorCellsMarked += pathfinder.markObservedFloorFromPoints([pt[0], 0.0, pt[2]], 0.0, 0.15);
-        }
-      }
+    // Also check reconstructed surface mesh vertices with upward normals if available
+    const firstMesh = (sceneGraph.surface_meshes || [])[0];
+    if (firstMesh?.vertices?.length >= 3) {
+      floorCellsMarked += pathfinder.markObservedFloorFromPoints(
+        firstMesh.vertices,
+        0.0,
+        0.24,
+        1,
+        firstMesh.normals || null
+      );
     }
   }
 
