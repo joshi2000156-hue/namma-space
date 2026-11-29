@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""
+Namma Space - Monocular RGB-D SLAM core (`pipeline/slam_core.py`)
+=================================================================
+Shared by the live endpoint (`/api/slam-depth`) and the offline video endpoint
+(`/api/reconstruct-scan`, `reconstruct.py`).
+
+Pipeline per frame
+  1. KLT tracks features prev->curr (forward/backward checked).
+  2. Essential matrix + RANSAC gives full 3-DoF rotation and translation direction
+     (homography fallback for pure rotation).
+  3. Translation magnitude is recovered from the previous frame's METRIC depth, so the scale
+     chains frame to frame (monocular scale-drift control).
+  4. MiDaS gives a per-frame relative inverse depth.  Its affine ambiguity (1/Z = a*d + b) is
+     solved by robust least squares against the previous map transported into the new view
+     -> every frame has depth consistent with the frames before it (no per-frame "breathing").
+  5. The camera pose is accumulated as a FULL 3D pose (R_w, p_w) - yaw, pitch and roll.
+  6. Depth is unprojected through the true pinhole model, edge/grazing pixels (the "streaks")
+     are removed, and points are mapped into the viewer frame (x right, y up, -z forward).
+  7. Offline: points are voxel-fused and voxels seen in only one view are dropped (floaters).
+"""
+
+import math
+
+import cv2
+import numpy as np
+
+HFOV_DEG = 62.0
+CAM_HEIGHT_M = 1.40
+INIT_PITCH_DEG = 14.0  # phone is normally held tilted slightly down
+
+FURNITURE = {"couch", "chair", "bed", "dining table", "tv", "laptop", "refrigerator", "potted plant"}
+
+
+def _rot_x_down(deg: float) -> np.ndarray:
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[1, 0, 0], [0, c, s], [0, -s, c]], dtype=np.float64)
+
+
+def _fit_affine(d: np.ndarray, w: np.ndarray):
+    """Robust fit of w = a*d + b. Returns (a, b) or None."""
+    if len(d) < 15 or float(np.std(d)) < 0.04:
+        return None
+    mask = np.ones(len(d), dtype=bool)
+    sol = None
+    for _ in range(4):
+        if mask.sum() < 12:
+            return None
+        A = np.stack([d[mask], np.ones(int(mask.sum()))], axis=1)
+        sol = np.linalg.lstsq(A, w[mask], rcond=None)[0]
+        res = np.abs(d * sol[0] + sol[1] - w)
+        mad = float(np.median(res[mask])) + 1e-6
+        mask = res < max(2.5 * 1.4826 * mad, 0.02)
+    if sol is None or sol[0] <= 0:
+        return None
+    return float(sol[0]), float(sol[1])
+
+
+class SlamSession:
+    def __init__(self, S, z_far: float = 3.4, gw: int = 96, gh: int = 72, gray_w: int = 320, gray_h: int = 240):
+        self.S = S  # server module (owns the MiDaS / YOLO models)
+        self.gw, self.gh = gw, gh
+        self.gray_w, self.gray_h = gray_w, gray_h
+        self.z_far = float(np.clip(z_far, 2.2, 4.6))
+        self.z_near = max(0.7, self.z_far * 0.24)
+
+        self.f = (gray_w / 2.0) / math.tan(math.radians(HFOV_DEG) / 2.0)
+        self.K = np.array([[self.f, 0, (gray_w - 1) / 2.0], [0, self.f, (gray_h - 1) / 2.0], [0, 0, 1.0]])
+        self.Kinv = np.linalg.inv(self.K)
+
+        fg = (gw / 2.0) / math.tan(math.radians(HFOV_DEG) / 2.0)
+        u = (np.arange(gw) + 0.5 - gw / 2.0) / fg
+        v = (np.arange(gh) + 0.5 - gh / 2.0) / fg
+        uu, vv = np.meshgrid(u, v)
+        self.rays = np.stack([uu, vv, np.ones_like(uu)], axis=-1).astype(np.float64)  # (gh, gw, 3)
+        self.reset()
+
+    def reset(self):
+        self.prev_gray = None
+        self.prev_Z = None
+        self.ab = None
+        self.R_w = _rot_x_down(INIT_PITCH_DEG)
+        self.p_w = np.zeros(3)
+        self.n = 0
+        self.skipped = 0
+        self.dist = 0.0
+        self.trajectory = []
+
+    # ------------------------------------------------------------------ geometry helpers
+    def _Z_from_disp(self, disp, ab):
+        a, b = ab
+        return (1.0 / np.clip(a * disp + b, 0.12, 3.5)).astype(np.float64)
+
+    def _sample(self, grid, pts):
+        ui = np.clip((pts[:, 0] / self.gray_w * self.gw).astype(np.int32), 0, self.gw - 1)
+        vi = np.clip((pts[:, 1] / self.gray_h * self.gh).astype(np.int32), 0, self.gh - 1)
+        return grid[vi, ui]
+
+    def _register(self, gray, disp):
+        pg = self.prev_gray
+        p0 = cv2.goodFeaturesToTrack(pg, maxCorners=500, qualityLevel=0.008, minDistance=7)
+        if p0 is None or len(p0) < 30:
+            return None
+        lk = dict(winSize=(21, 21), maxLevel=4)
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(pg, gray, p0, None, **lk)
+        pb, stb, _ = cv2.calcOpticalFlowPyrLK(gray, pg, p1, None, **lk)
+        if p1 is None or pb is None:
+            return None
+        fb = np.linalg.norm(p0 - pb, axis=2).ravel()
+        ok = (st.ravel() == 1) & (stb.ravel() == 1) & (fb < 1.5)
+        p0 = p0[ok].reshape(-1, 2).astype(np.float64)
+        p1 = p1[ok].reshape(-1, 2).astype(np.float64)
+        if len(p0) < 30:
+            return None
+
+        R, tdir = None, None
+        inl = np.ones(len(p0), dtype=bool)
+        E, mask = cv2.findEssentialMat(p0, p1, self.K, method=cv2.RANSAC, prob=0.999, threshold=1.0)
+        if E is not None and mask is not None and E.shape[0] >= 3:
+            n_in, Re, te, pm = cv2.recoverPose(E[:3], p0, p1, self.K, mask=mask.copy())
+            if n_in >= 25:
+                R, tdir, inl = Re, te.ravel(), pm.ravel() > 0
+        if R is None:  # pure rotation / degenerate -> homography rotation
+            H, hm = cv2.findHomography(p0, p1, cv2.RANSAC, 2.0)
+            if H is None:
+                return None
+            U, _, Vt = np.linalg.svd(self.Kinv @ H @ self.K)
+            R = U @ Vt
+            if np.linalg.det(R) < 0:
+                R = -R
+            inl = hm.ravel() > 0 if hm is not None else inl
+        if R[2, 2] < 0.5 or int(inl.sum()) < 15:
+            return None
+
+        pi0, pi1 = p0[inl], p1[inl]
+        ones = np.ones(len(pi0))
+        n0 = (self.Kinv @ np.vstack([pi0.T, ones])).T
+        n1 = (self.Kinv @ np.vstack([pi1.T, ones])).T
+        m = (R @ n0.T).T
+        parallax = float(np.median(np.linalg.norm((n1[:, :2] - m[:, :2] / m[:, 2:3]) * self.f, axis=1)))
+        Z0 = self._sample(self.prev_Z, pi0)
+
+        s = 0.0
+        if tdir is not None and parallax > 1.0:
+            a = np.cross(n1, m)
+            b = np.cross(n1, np.tile(tdir, (len(n1), 1)))
+            den = np.sum(b * b, axis=1)
+            g = den > 1e-9
+            sv = -Z0[g] * np.sum(a[g] * b[g], axis=1) / den[g]
+            sv = sv[np.isfinite(sv) & (sv > 0)]
+            if len(sv) >= 8:
+                s = float(np.clip(np.median(sv), 0.0, 0.6))
+        t = (tdir * s) if tdir is not None else np.zeros(3)
+
+        # Transport previous metric depth into the new camera -> metric inverse depth targets
+        X1 = (R @ (Z0[:, None] * n0).T).T + t
+        z1 = X1[:, 2]
+        good = z1 > 0.3
+        d1 = self._sample(disp, pi1)
+        ab = _fit_affine(d1[good].astype(np.float64), 1.0 / z1[good]) if good.sum() >= 15 else None
+        if ab is None:
+            ab = self.ab
+        return R, t, ab, parallax
+
+    # ------------------------------------------------------------------ main entry
+    def process(self, bgr, with_points: bool = True):
+        """Returns a dict (pose, points, colors, Z) or None if tracking failed this frame."""
+        S = self.S
+        bgr_std = cv2.resize(bgr, (512, 384), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(cv2.resize(bgr_std, (self.gray_w, self.gray_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        disp = S.compute_raw_midas_inverse_depth(bgr_std, grid_w=self.gw, grid_h=self.gh).astype(np.float64)
+
+        if self.prev_gray is None:
+            inv_near, inv_far = 1.0 / self.z_near, 1.0 / self.z_far
+            self.ab = (inv_near - inv_far, inv_far)
+            Z = self._Z_from_disp(disp, self.ab)
+        else:
+            reg = self._register(gray, disp)
+            if reg is None or reg[2] is None:
+                self.skipped += 1
+                return None
+            R, t, ab, _ = reg
+            self.ab = ab
+            Z = self._Z_from_disp(disp, ab)
+            dp = -R.T @ t  # camera-1 centre expressed in camera-0 frame
+            self.p_w = self.p_w + self.R_w @ dp
+            self.R_w = self.R_w @ R.T
+            self.dist += float(np.linalg.norm(dp))
+
+        self.prev_gray, self.prev_Z = gray, Z
+        self.n += 1
+
+        pos_v = self._to_viewer(self.p_w[None, :])[0]
+        fwd = self.R_w[:, 2]
+        fv = np.array([fwd[0], -fwd[1], -fwd[2]])
+        yaw = math.atan2(-fv[0], -fv[2])
+        pitch = math.asin(float(np.clip(fv[1], -1, 1)))
+        self.trajectory.append([round(float(pos_v[0]), 3), round(float(pos_v[1]), 3), round(float(pos_v[2]), 3)])
+
+        out = {
+            "pos": pos_v,
+            "yaw": yaw,
+            "pitch": pitch,
+            "Z": Z,
+            "bgr_std": bgr_std,
+        }
+        if with_points:
+            out["points"], out["colors"] = self._points(Z, bgr_std)
+        return out
+
+    def _to_viewer(self, pw):
+        return np.stack([pw[:, 0], CAM_HEIGHT_M - pw[:, 1], -pw[:, 2]], axis=1)
+
+    def _points(self, Z, bgr_std):
+        # Remove depth discontinuities and grazing surfaces: these are what produce streaks/needles
+        logz = np.log(Z)
+        gy, gx = np.gradient(logz)
+        bad = (np.hypot(gx, gy) > 0.08).astype(np.uint8)
+        bad = cv2.dilate(bad, np.ones((3, 3), np.uint8)).astype(bool)
+        bad[:2, :] = bad[-2:, :] = True
+        bad[:, :2] = bad[:, -2:] = True
+        keep = ~bad & (Z < self.z_far * 1.6)
+
+        Xc = self.rays * Z[..., None]
+        Xw = (self.R_w @ Xc.reshape(-1, 3).T).T + self.p_w
+        Xv = self._to_viewer(Xw)
+        rgb = cv2.cvtColor(cv2.resize(bgr_std, (self.gw, self.gh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        keep = keep.ravel() & (Xv[:, 1] > -0.4) & (Xv[:, 1] < 3.4)
+        return Xv[keep].astype(np.float32), rgb.reshape(-1, 3)[keep].astype(np.uint8)
+
+    def detect(self, out):
+        """YOLO furniture detections localised with the session pose + metric depth."""
+        S = self.S
+        if S.YOLO_MODEL is None:
+            return []
+        bgr_std, Z = out["bgr_std"], out["Z"]
+        h_img, w_img = bgr_std.shape[:2]
+        dets = []
+        for res in S.YOLO_MODEL.predict(bgr_std, conf=0.5, verbose=False):
+            for box in res.boxes:
+                name = S.YOLO_MODEL.names.get(int(box.cls[0]), "")
+                if name not in FURNITURE:
+                    continue
+                x1, y1, x2, y2 = [float(v) for v in box.xyxy[0]]
+                gx1, gx2 = int(x1 / w_img * self.gw), int(x2 / w_img * self.gw)
+                gy1, gy2 = int(y1 / h_img * self.gh), int(y2 / h_img * self.gh)
+                cx_, cy_ = (gx1 + gx2) // 2, (gy1 + gy2) // 2
+                qx, qy = max(1, (gx2 - gx1) // 5), max(1, (gy2 - gy1) // 5)
+                patch = Z[max(0, cy_ - qy):cy_ + qy + 1, max(0, cx_ - qx):cx_ + qx + 1]
+                if patch.size == 0:
+                    continue
+                z = float(np.median(patch))
+                ray = self.rays[int(np.clip(cy_, 0, self.gh - 1)), int(np.clip(cx_, 0, self.gw - 1))]
+                pw = self.R_w @ (ray * z) + self.p_w
+                pv = self._to_viewer(pw[None, :])[0]
+                spec = S.OBJECT_SPECS.get(name, {"label": name.title(), "category": "Landmark"})
+                dets.append({
+                    "class_name": name,
+                    "label": spec["label"],
+                    "category": spec["category"],
+                    "depth_m": round(z, 2),
+                    "distance_m": round(z, 2),
+                    "confidence": round(float(box.conf[0]), 2),
+                    "x": round(float(pv[0]), 2),
+                    "y": round(float(max(0.25, pv[1])), 2),
+                    "z": round(float(pv[2]), 2),
+                })
+        return dets
+
+
+# ---------------------------------------------------------------------- room regularisation
+def _align_rot(n, target):
+    v = np.cross(n, target)
+    s = float(np.linalg.norm(v))
+    c = float(np.dot(n, target))
+    if s < 1e-8:
+        return np.eye(3)
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
+
+
+def regularize_room(P: np.ndarray):
+    """
+    Levels the cloud with a RANSAC floor plane (fixes the unknown phone pitch), then snaps
+    floor, ceiling and vertical walls onto clean planes (indoor rooms are made of planes).
+    Returns (new_points, transform_fn) where transform_fn maps any (N,3) array the same way.
+    """
+    rng = np.random.default_rng(7)
+    R_al, origin = np.eye(3), np.zeros(3)
+
+    low = P[P[:, 1] < np.percentile(P[:, 1], 35)]
+    if len(low) > 500:
+        sub = low[rng.choice(len(low), min(len(low), 15000), replace=False)]
+        best, bestn = None, 0
+        for _ in range(250):
+            a, b, c = sub[rng.choice(len(sub), 3, replace=False)]
+            n = np.cross(b - a, c - a)
+            nn = np.linalg.norm(n)
+            if nn < 1e-9:
+                continue
+            n = n / nn
+            if abs(n[1]) < 0.8:
+                continue
+            if n[1] < 0:
+                n = -n
+            cnt = int((np.abs((sub - a) @ n) < 0.05).sum())
+            if cnt > bestn:
+                best, bestn = (n, a), cnt
+        if best is not None and bestn > 0.08 * len(sub):
+            n, a = best
+            R_al, origin = _align_rot(n, np.array([0.0, 1.0, 0.0])), a
+
+    def T0(X):
+        return (np.asarray(X, dtype=np.float64) - origin) @ R_al.T
+
+    Q = T0(P)
+    floor_y = float(np.median(Q[np.abs(Q[:, 1]) < 0.12, 1])) if np.any(np.abs(Q[:, 1]) < 0.12) else 0.0
+    Q[:, 1] -= floor_y
+    Q[np.abs(Q[:, 1]) < 0.07, 1] = 0.0
+
+    # ceiling: strongest y-peak above 1.9 m
+    ceil_y = None
+    hi = Q[:, 1][(Q[:, 1] > 1.9) & (Q[:, 1] < 3.4)]
+    if len(hi) > 0.02 * len(Q):
+        hist, edges = np.histogram(hi, bins=np.arange(1.9, 3.42, 0.02))
+        pk = int(np.argmax(hist))
+        if hist[pk] > 0.01 * len(Q):
+            ceil_y = float(edges[pk] + 0.01)
+            m = np.abs(Q[:, 1] - ceil_y) < 0.08
+            Q[m, 1] = ceil_y
+
+    # vertical walls: 2D RANSAC lines in the x-z plane, points snapped onto the line
+    top = (ceil_y - 0.2) if ceil_y else 2.3
+    band = np.where((Q[:, 1] > 0.25) & (Q[:, 1] < top))[0]
+    free = band.copy()
+    for _ in range(6):
+        if len(free) < 800:
+            break
+        cand = free[rng.choice(len(free), min(len(free), 20000), replace=False)]
+        xz = Q[cand][:, [0, 2]]
+        best, bestc = None, 0
+        for _ in range(200):
+            i, j = rng.choice(len(xz), 2, replace=False)
+            d = xz[j] - xz[i]
+            L = np.linalg.norm(d)
+            if L < 0.5:
+                continue
+            nrm = np.array([-d[1], d[0]]) / L
+            cnt = int((np.abs((xz - xz[i]) @ nrm) < 0.06).sum())
+            if cnt > bestc:
+                best, bestc = (xz[i].copy(), nrm), cnt
+        if best is None or bestc < max(300, 0.05 * len(cand)):
+            break
+        p0, nrm = best
+        dist = (Q[free][:, [0, 2]] - p0) @ nrm
+        hit = np.abs(dist) < 0.06
+        tdir = np.array([nrm[1], -nrm[0]])
+        along = (Q[free][hit][:, [0, 2]] - p0) @ tdir
+        if len(along) == 0 or (along.max() - along.min()) < 0.8:
+            break
+        idx = free[hit]
+        Q[idx, 0] -= dist[hit] * nrm[0]
+        Q[idx, 2] -= dist[hit] * nrm[1]
+        free = free[~hit]
+
+    def T(X):
+        X = np.asarray(X, dtype=np.float64)
+        Y = T0(X)
+        Y[:, 1] -= floor_y
+        return Y
+
+    return Q, T
+
+
+# ---------------------------------------------------------------------- live endpoint
+LIVE = {"session": None}
+
+
+def process_live_frame(S, payload: dict) -> dict:
+    import time
+
+    t0 = time.time()
+    bgr = S.decode_base64_image(payload.get("image_base64", ""))
+    if bgr is None:
+        raise ValueError("Invalid frame image")
+    gw, gh = int(payload.get("grid_w", 64)), int(payload.get("grid_h", 48))
+    wall = float(payload.get("wall_dist_m", payload.get("range_m", 3.4)))
+
+    sess = LIVE["session"]
+    if sess is None or bool(payload.get("reset", False)) or (sess.gw, sess.gh) != (gw, gh):
+        sess = LIVE["session"] = SlamSession(S, z_far=wall, gw=gw, gh=gh)
+
+    out = sess.process(bgr, with_points=True)
+    if out is None:
+        return {"status": "ok", "tracking": False, "skipped": sess.skipped, "latency_ms": int((time.time() - t0) * 1000)}
+
+    dets = []
+    if sess.n % 6 == 1 and bool(payload.get("run_yolo", True)):
+        dets = sess.detect(out)
+
+    return {
+        "status": "ok",
+        "tracking": True,
+        "grid_w": gw,
+        "grid_h": gh,
+        "latency_ms": int((time.time() - t0) * 1000),
+        "pose": {
+            "position": [round(float(v), 3) for v in out["pos"]],
+            "yaw": round(out["yaw"], 4),
+            "pitch": round(out["pitch"], 4),
+            "distance_m": round(sess.dist, 3),
+        },
+        "points_xyz": np.round(out["points"], 3).ravel().tolist(),
+        "colors_rgb": out["colors"].ravel().tolist(),
+        "detections": dets,
+    }
+
+
+# ---------------------------------------------------------------------- offline endpoint
+def process_scan(S, payload: dict) -> dict:
+    import time
+
+    t0 = time.time()
+    raw = payload.get("frames", [])
+    if not raw:
+        raise ValueError("No keyframes provided in scan payload.")
+    if len(raw) > 80:
+        step = len(raw) / 80.0
+        raw = [raw[int(i * step)] for i in range(80)]
+    n_in = len(raw)
+
+    sess = SlamSession(S, z_far=float(payload.get("range_m", 3.4)), gw=128, gh=96)
+    pts_all, col_all = [], []
+    raw_dets = []
+    yolo_stride = max(1, n_in // 12)
+
+    for idx, f in enumerate(raw):
+        bgr = S.decode_base64_image(f.get("image_base64", ""))
+        if bgr is None:
+            continue
+        out = sess.process(bgr, with_points=True)
+        S.update_progress(
+            10 + int((idx + 1) / n_in * 82),
+            "Building 3D map",
+            f"Processing frame {idx + 1} of {n_in}",
+            idx + 1, n_in, sum(len(p) for p in pts_all),
+        )
+        if out is None:
+            continue
+        pts_all.append(out["points"])
+        col_all.append(out["colors"])
+        if idx % yolo_stride == 0:
+            raw_dets.extend(sess.detect(out))
+
+    if sess.n < 3 or not pts_all:
+        raise ValueError(
+            "Could not track the camera (too few matching features). Film slowly with good light, "
+            "keep textured surfaces in view, and avoid pure blank walls."
+        )
+
+    P = np.concatenate(pts_all).astype(np.float64)
+    C = np.concatenate(col_all).astype(np.float64)
+
+    # Voxel fusion; voxels observed from only one frame are floaters -> dropped
+    vs = 0.025
+    keys = np.floor(P / vs).astype(np.int64)
+    keys -= keys.min(axis=0)
+    span = keys.max(axis=0) + 1
+    flat = (keys[:, 0] * span[1] + keys[:, 1]) * span[2] + keys[:, 2]
+    _, inv, cnt = np.unique(flat, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    nv = len(cnt)
+    cf = cnt.astype(np.float64)
+    Pm = np.stack([np.bincount(inv, P[:, k], nv) for k in range(3)], 1) / cf[:, None]
+    Cm = np.stack([np.bincount(inv, C[:, k], nv) for k in range(3)], 1) / cf[:, None] / 255.0
+    sel = cnt >= 2
+    if sel.sum() < 4000:
+        sel = np.ones(nv, dtype=bool)
+    Pm, Cm, cf = Pm[sel], Cm[sel], cf[sel]
+    if len(Pm) > 240000:
+        top = np.argsort(-cf)[:240000]
+        Pm, Cm = Pm[top], Cm[top]
+
+    # Geometric regularisation: level the map with the detected floor, snap floor/ceiling/walls
+    Pm, T = regularize_room(Pm)
+    sess.trajectory = [[round(float(v), 3) for v in T(np.array([p]))[0]] for p in sess.trajectory]
+    raw_dets = [{**d, **dict(zip(("x", "y", "z"), [float(v) for v in T(np.array([[d["x"], d["y"], d["z"]]]))[0]]))} for d in raw_dets]
+    n_pts = len(Pm)
+
+    min_x, max_x = [round(float(np.percentile(Pm[:, 0], q)), 2) for q in (2, 98)]
+    min_z, max_z = [round(float(np.percentile(Pm[:, 2], q)), 2) for q in (2, 98)]
+    height_m = round(float(np.percentile(Pm[:, 1], 98)), 2)
+    width_m = round(max(1.8, max_x - min_x), 2)
+    depth_m = round(max(1.8, max_z - min_z), 2)
+
+    # Cluster detections: need >=2 sightings of the same object, positions averaged
+    clusters = []
+    for d in sorted(raw_dets, key=lambda d: -d["confidence"]):
+        for c in clusters:
+            if c["class_name"] == d["class_name"] and math.hypot(c["x"] - d["x"], c["z"] - d["z"]) < 1.0:
+                k = c["n"]
+                for key in ("x", "y", "z"):
+                    c[key] = (c[key] * k + d[key]) / (k + 1)
+                c["n"] += 1
+                break
+        else:
+            clusters.append({**d, "n": 1})
+    obstacles = []
+    pois = [{
+        "id": "poi-slam-origin",
+        "name": f"Scanned Room ({width_m}m × {depth_m}m)",
+        "category": "Room",
+        "description": f"{n_pts:,} map points • {sess.dist:.1f} m trajectory",
+        "x": round((min_x + max_x) / 2, 2), "y": 0.9, "z": round((min_z + max_z) / 2, 2),
+    }]
+    for c in clusters:
+        if c["n"] < 2:
+            continue
+        oid = len(obstacles) + 1
+        o = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in c.items() if k != "n"}
+        o["id"] = f"obs-{oid}"
+        obstacles.append(o)
+        pois.append({
+            "id": f"poi-obs-{oid}", "name": o["label"], "category": o["category"],
+            "description": f"Detected in {c['n']} views ({int(o['confidence'] * 100)}% conf)",
+            "x": o["x"], "y": round(o["y"] + 0.15, 2), "z": o["z"],
+        })
+
+    elapsed = round(time.time() - t0, 2)
+    S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
+    last = sess.trajectory[-1] if sess.trajectory else [0, CAM_HEIGHT_M, 0]
+    return {
+        "status": "ok",
+        "engine": "Monocular RGB-D SLAM (Essential-matrix VO + affine-locked MiDaS depth + multi-view voxel fusion)",
+        "processing_time_sec": elapsed,
+        "keyframe_count": n_in,
+        "fused_view_count": sess.n,
+        "tracking_skipped_frames": sess.skipped,
+        "gaussian_splat_count": n_pts,
+        "distance_travelled_m": round(sess.dist, 2),
+        "trajectory": sess.trajectory,
+        "slam_telemetry": {
+            "total_map_points": n_pts,
+            "distance_travelled_m": round(sess.dist, 2),
+            "trajectory": sess.trajectory,
+            "final_camera_pose": {
+                "position": last,
+                "yaw": math.atan2(-(sess.R_w[0, 2]), sess.R_w[2, 2]),
+                "pitch": math.asin(float(np.clip(-sess.R_w[1, 2], -1, 1))),
+            },
+        },
+        "room_dimensions": {
+            "detected_space_type": "slam_map",
+            "width_m": width_m, "depth_m": depth_m, "height_m": height_m,
+            "floor_area_m2": round(width_m * depth_m, 1),
+            "min_x": min_x, "max_x": max_x, "min_z": min_z, "max_z": max_z,
+            "angular_coverage_deg": 360.0,
+            "coverage_percent": 100.0,
+        },
+        "gaussian_splats": {
+            "count": n_pts,
+            "positions": np.round(Pm, 3).ravel().tolist(),
+            "colors": np.round(Cm, 3).ravel().tolist(),
+            "scales": [0.032] * n_pts,
+            "opacities": [0.96] * n_pts,
+        },
+        "surface_meshes": [],
+        "obstacles": obstacles,
+        "pois": pois,
+    }

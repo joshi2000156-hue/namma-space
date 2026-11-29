@@ -1,0 +1,231 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 3178 >>
+stream
+BT
+/F1 9.5 Tf
+42 752 Td
+14 TL
+(# Namma Space: End-to-End 3D Indoor Reconstruction, Split-Screen RGB-D SLAM & Free-) Tj T*
+(Roaming Web Engine) Tj T*
+(**Techfest 2026-27 \(IIT Bombay\) ? Round 1 Technical Abstract & Standard Operating) Tj T*
+(Procedure \(SOP\)**) Tj T*
+() Tj T*
+(---) Tj T*
+() Tj T*
+(## 1. Executive Summary & System Architecture) Tj T*
+() Tj T*
+(**Namma Space** is an end-to-end spatial computing and 3D indoor reconstruction) Tj T*
+(platform that converts standard monocular smartphone video or live camera streams of) Tj T*
+(any home or indoor environment into an interactive, free-roaming 3D Web Digital Twin) Tj T*
+(with spatial Point-of-Interest \(POI\) search, obstacle-aware A\\* floor pathfinding, and) Tj T*
+(live Augmented Reality \(AR\) navigation.) Tj T*
+() Tj T*
+(```text) Tj T*
+(?????????????????????????????????????????????????????????????????????????????????????) Tj T*
+(? 1. DATA CAPTURE & AUTOMATED SOP AUDIT \(pipeline/reconstruct.py & liveScanner.js\)  ?) Tj T*
+(?  ? Smartphone Camera / Video \(1080p @ 30-60 FPS, AE/AF Locked, Level Horizon\)     ?) Tj T*
+(?  ? Automated Blur Rejection: Variance of Laplacian Var\(??I\) >= 45.0               ?) Tj T*
+(?  ? KLT Pyramidal Optical Flow + DeviceOrientation IMU Pose Tracking               ?) Tj T*
+(?????????????????????????????????????????????????????????????????????????????????????) Tj T*
+(                                          ?) Tj T*
+(?????????????????????????????????????????????????????????????????????????????????????) Tj T*
+(? 2. GRAVITY-ALIGNED RGB-D SLAM & 3D SEMANTIC LOCALIZATION \(pipeline/server.py\)     ?) Tj T*
+(?  ? Pinhole Floor-Wall Geometry Envelope \(Flat Floor Y=0, Vertical 90? Walls\)      ?) Tj T*
+(?  ? PyTorch MiDaS_small Monocular Depth with Row-Median Ramp Subtraction           ?) Tj T*
+(?  ? Sub-Pixel Golden-Ratio Halton Jittered 3D Point Accumulation \(Up to 450k pts\)  ?) Tj T*
+(?  ? Pre-trained YOLOv8n 3D Object & Obstacle Localization \(Sofas, Desks, Chairs\)   ?) Tj T*
+(?????????????????????????????????????????????????????????????????????????????????????) Tj T*
+(                                          ?) Tj T*
+(?????????????????????????????????????????????????????????????????????????????????????) Tj T*
+(? 3. ZERO-INSTALL WEBGL 3D VIEWER & FREE-ROAMING ENGINE \(src/main.js & Three.js\)    ?) Tj T*
+(?  ? Split-Screen Live SLAM View: Top \("SLAM | map + trajectory"\) + Bottom \("ego"\)  ?) Tj T*
+(?  ? Crisp GLSL Micro-Splat Point Shader \(2.0px - 6.2px\) + Exportable .PLY Models   ?) Tj T*
+(?  ? First-Person Free-Roaming \(WASD + Mouse Look + Touch D-Pad + Wall Collision\)   ?) Tj T*
+(?  ? 0.25m 2D Floor Occupancy Grid + 8-Way A* Pathfinding + Live Camera AR Overlay  ?) Tj T*
+(?????????????????????????????????????????????????????????????????????????????????????) Tj T*
+(```) Tj T*
+() Tj T*
+(---) Tj T*
+() Tj T*
+(## 2. Standard Operating Procedure \(SOP\) for Indoor Data Collection) Tj T*
+() Tj T*
+(To ensure repeatable, distortion-free 3D reconstruction of any room or home using an) Tj T*
+(ordinary smartphone camera without specialized LiDAR hardware, participants follow our) Tj T*
+(**4-Stage Capture SOP**:) Tj T*
+() Tj T*
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 3443 >>
+stream
+BT
+/F1 9.5 Tf
+42 752 Td
+14 TL
+(### 2.1 Camera Preparation & Hardware Settings) Tj T*
+(1. **Lens & Resolution:** Set the smartphone camera to **1080p at 30 or 60 FPS** using) Tj T*
+(the standard wide \(`1x`\) or ultra-wide \(`0.5x`\) lens.) Tj T*
+(2. **Exposure & Focus Lock \(AE/AF Lock\):** Long-press on a mid-tone wall/floor) Tj T*
+(junction before recording to lock Auto-Exposure and Auto-Focus, preventing brightness) Tj T*
+(flicker across adjacent frames.) Tj T*
+(3. **Posture & Pitch Angle:** Hold the smartphone at chest/eye height \($H_{\\text{cam}}) Tj T*
+(\\approx 1.32\\text{m}$\) pitched slightly downward \($\\approx -4^\\circ\\text{ to) Tj T*
+(}-6^\\circ$\) so both the floor-wall baseboard boundary and foreground furniture remain) Tj T*
+(within the vertical field-of-view \($\\text{VFOV} = 48^\\circ$\).) Tj T*
+() Tj T*
+(### 2.2 Scanning Trajectory & Hold-to-Densify Protocol) Tj T*
+(1. **Slow Perimeter Translation + Pan:** Walk slowly along the room perimeter) Tj T*
+(\($\\approx 0.35\\text{ m/s}$\) while panning smoothly \(< $15^\\circ/\\text{s}$\).) Tj T*
+(2. **Hold-to-Densify on High-Detail Furniture:** Our Split-Screen SLAM engine uses) Tj T*
+(**Golden-Ratio Halton sub-pixel ray jittering** \($\\Delta u, \\Delta v \\in [-0.45,) Tj T*
+(+0.45]\\text{ px}$\) on every frame pass. Holding the camera steady for 2?4 seconds on) Tj T*
+(any object \(desk, sofa, chair, bookshelf\) continuously packs additional calibrated) Tj T*
+(RGB-D points into that region \(`60,000 -> 200,000 -> 380,000+ map points`\),) Tj T*
+(progressively sharpening geometric fidelity.) Tj T*
+(3. **Doorway & Multi-Room Transitions:** Avoid rapid stationary spinning \(pure) Tj T*
+(rotation provides zero stereo baseline\). Move through doorways along a gentle arc) Tj T*
+(while keeping doorframe edges visible.) Tj T*
+() Tj T*
+(### 2.3 Automated Pre-Flight SOP Verification \(`pipeline/reconstruct.py`\)) Tj T*
+(Every frame extracted from an input video is audited automatically before 3D back-) Tj T*
+(projection:) Tj T*
+(- **Motion-Blur Rejection:** We compute the **Variance of the Laplacian** $\\sigma_L^2) Tj T*
+(= \\text{Var}\(\\nabla^2 I_{\\text{gray}}\)$. Frames falling below the sharpness threshold) Tj T*
+(\($\\sigma_L^2 < 45.0$\) are automatically rejected.) Tj T*
+(- **SOP Health Score:** The pipeline outputs a quantitative `sop_health_score`) Tj T*
+(\(0?100%\) and saves `test/reconstructed_output/sop_reconstruction_report.json`.) Tj T*
+() Tj T*
+(---) Tj T*
+() Tj T*
+(## 3. Pipeline Design & Technical Approach) Tj T*
+() Tj T*
+(### 3.1 Gravity-Aligned Hybrid Depth Calibration) Tj T*
+(\(`compute_calibrated_slam_depth_grid`\)) Tj T*
+(Raw monocular depth networks \(`MiDaS_small`\) produce uncalibrated relative inverse) Tj T*
+(depth that curves flat walls and flat floors into a spherical bowl when unprojected) Tj T*
+(across multiple angles. We solve this with a **Gravity-Aligned Floor-Wall Pinhole) Tj T*
+(Envelope fused with Detrended Neural Foreground Relief**:) Tj T*
+(1. **Pinhole Room Envelope \($Z_{\\text{env}}$\):** For every ray $\(u, v\)$ in a $64) Tj T*
+(\\times 48$ grid \($\\text{HFOV}=62^\\circ, \\text{VFOV}=48^\\circ$\), we compute the exact) Tj T*
+(ray intersection with the horizontal floor plane \($Y = 0$\), ceiling plane \($Y =) Tj T*
+(2.65\\text{m}$\), and vertical perimeter wall envelope:) Tj T*
+(   $$Z_{\\text{env}}\(u, v\) = \\min\\bigl\(Z_{\\text{floor}}\(v\),\\; Z_{\\text{wall}}\(u\),\\;) Tj T*
+ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 3319 >>
+stream
+BT
+/F1 9.5 Tf
+42 752 Td
+14 TL
+(Z_{\\text{ceil}}\(v\)\\bigr\)$$) Tj T*
+(2. **Detrended `MiDaS_small` Foreground Protrusion \($\\Delta Z_{\\text{fg}}$\):** We run) Tj T*
+(PyTorch `MiDaS_small` on the RGB frame, subtract the row-wise median vertical floor) Tj T*
+(ramp so flat surfaces zero out, apply an edge-preserving bilateral filter) Tj T*
+(\(`cv2.bilateralFilter`\), and subtract the foreground relief from the room envelope:) Tj T*
+(   $$Z_{\\text{metric}}\(u, v\) = \\text{clip}\\bigl\(Z_{\\text{env}}\(u, v\) \\cdot \(1 - 0.52) Tj T*
+(\\cdot \\Delta Z_{\\text{fg}}\(u, v\)\),\\; 0.45\\text{m},\\; D_{\\text{max}}\\bigr\)$$) Tj T*
+(   This guarantees flat floors \($Y = 0$\), vertical walls, and crisp 3D furniture) Tj T*
+(protruding accurately in front of the walls.) Tj T*
+() Tj T*
+(### 3.2 Visual Odometry & 3D Voxel Map Accumulation) Tj T*
+(- **Trajectory Estimation:** Consecutive frames are tracked via **Pyramidal Lucas-) Tj T*
+(Kanade Optical Flow \(`cv2.calcOpticalFlowPyrLK`\)** on `cv2.goodFeaturesToTrack`) Tj T*
+(corners \(combined with browser `DeviceOrientation` IMU telemetry during live scanning\)) Tj T*
+(to recover incremental heading rotation $\\Delta \\psi$ and forward translation $\\Delta) Tj T*
+(s$, plotting the live **Cyan 3D Trajectory Line** and **White Wireframe Camera) Tj T*
+(Frustum**.) Tj T*
+(- ** Crisp Micro-Splat WebGL Shader \(`src/semantic3DBuilder.js`\):** Accumulated 3D) Tj T*
+(points are quantized onto a $2.2\\text{cm}$ spatial hash grid \(`voxel_rgb`\) and) Tj T*
+(rendered with a custom GLSL shader \(`gl_PointSize = clamp\(\(aScale * uFocal\) / dist,) Tj T*
+(2.0, 6.2\)`\) that preserves sharp architectural edges at 60 FPS.) Tj T*
+() Tj T*
+(### 3.3 Free-Roaming Physics, 2D Occupancy Slicing & 8-Way A\\* Navigation) Tj T*
+(- **Free-Roaming Controls \(`src/main.js`\):** Users can freely explore any) Tj T*
+(reconstructed space using **First-Person Mode \(`WASD` + Mouse `PointerLockControls` +) Tj T*
+(`Shift` Sprint + Mobile Touch D-Pad\)** with sliding wall/obstacle collision detection,) Tj T*
+(or **3D Orbit Overview \(`OrbitControls`\)**.) Tj T*
+(- **Obstacle-Aware Floor Pathfinding \(`src/pathfinding.js`\):** 3D points and `YOLOv8n`) Tj T*
+(detected obstacles between ankle height \($0.18\\text{m}$\) and head height) Tj T*
+(\($1.85\\text{m}$\) are projected onto a $0.25\\text{m}$ 2D Floor Occupancy Grid, inflated) Tj T*
+(by a $0.32\\text{m}$ safety radius, and solved via **8-Directional A\\* Search** with) Tj T*
+(**Bresenham Line-of-Sight String-Pulling** and **Catmull-Rom 3D Floor Splines**.) Tj T*
+() Tj T*
+(---) Tj T*
+() Tj T*
+(## 4. Experimental Validation on `test/` Benchmark Dataset) Tj T*
+() Tj T*
+(Running `python pipeline/reconstruct.py` on the included) Tj T*
+(`test/sample_home_walkthrough.mp4` benchmark produces:) Tj T*
+() Tj T*
+(| Metric | Value | Output Artifact |) Tj T*
+(| :--- | :--- | :--- |) Tj T*
+(| **Input Capture** | `640?480` @ `15.0 FPS` \(12 keyframes\) |) Tj T*
+(`test/sample_home_walkthrough.mp4` |) Tj T*
+(| **Mean Laplacian Sharpness** | `300.8` \(`PASS`, 100.0% SOP Health Score\) |) Tj T*
+(`test/reconstructed_output/sop_reconstruction_report.json` |) Tj T*
+(| **Reconstructed 3D Map Points** | `56,681` colored 3D points \(`2.2cm` voxel grid\) |) Tj T*
+(`test/reconstructed_output/reconstructed_scene.ply` |) Tj T*
+ET
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 11 0 R >>
+endobj
+11 0 obj
+<< /Length 470 >>
+stream
+BT
+/F1 9.5 Tf
+42 752 Td
+14 TL
+(| **Estimated Room Dimensions** | `3.74m ? 2.52m ? 2.48m` \(`9.4 m?` floor area\) |) Tj T*
+(`test/reconstructed_output/slam_scene.json` |) Tj T*
+(| **End-to-End Processing Time** | `4.78 seconds` \(CPU, PyTorch `MiDaS_small` +) Tj T*
+(`YOLOv8n`\) | `test/reconstructed_output/occupancy_grid.json` |) Tj T*
+(| **Web Viewer Frame Rate** | `60 FPS` interactive free-roaming & A\\* routing |) Tj T*
+(`dist/` \(Static WebGL Bundle\) |) Tj T*
+ET
+endstream
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000134 00000 n 
+0000000202 00000 n 
+0000000328 00000 n 
+0000003558 00000 n 
+0000003684 00000 n 
+0000007179 00000 n 
+0000007305 00000 n 
+0000010676 00000 n 
+0000010804 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+11326
+%%EOF

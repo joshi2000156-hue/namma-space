@@ -1,0 +1,277 @@
+/**
+ * Namma Space - Solid 3D Surface + Overlapping Surfel & SLAM Trajectory Renderer (`src/semantic3DBuilder.js`)
+ * ============================================================================================================
+ * Renders:
+ *   1. Stitched Solid 3D Depth-Relief Surface Keyframe Meshes (`surface_meshes`) so walls, floors,
+ *      desks, beds, and furniture form continuous, gap-free photorealistic 3D surfaces (no dots!).
+ *   2. Dense Overlapping 3D Surfels (`gaussian_splats`) with a flat-top disk kernel (`3.8px - 12.0px`)
+ *      that fuses adjacent points without ever bloating into giant blurry balls.
+ *   3. Cyan 3D Camera Trajectory Line + White 3D Wireframe Camera Frustum (`slam_telemetry`).
+ */
+
+import * as THREE from 'three';
+
+const textureLoader = new THREE.TextureLoader();
+
+function loadHighResTexture(base64Str) {
+  return new Promise((resolve) => {
+    if (!base64Str) {
+      resolve(null);
+      return;
+    }
+    textureLoader.load(
+      base64Str,
+      (tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.minFilter = THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        resolve(tex);
+      },
+      undefined,
+      () => resolve(null)
+    );
+  });
+}
+
+/**
+ * Creates a dense overlapping 3D Surfel Cloud (`THREE.Points`) with a flat-top disk kernel
+ * (`3.8px – 12.0px`) so adjacent points touch seamlessly without giant blurry balls or tiny separated dots!
+ */
+export function create3DGaussianSplatCloud(splatData) {
+  const count = splatData.count || 0;
+  if (count === 0 || !splatData.positions) return null;
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(splatData.positions, 3));
+  geom.setAttribute('aColor', new THREE.Float32BufferAttribute(splatData.colors, 3));
+
+  const scales =
+    splatData.scales && splatData.scales.length === count
+      ? splatData.scales
+      : new Float32Array(count).fill(0.028);
+  const opacities =
+    splatData.opacities && splatData.opacities.length === count
+      ? splatData.opacities
+      : new Float32Array(count).fill(0.96);
+
+  geom.setAttribute('aScale', new THREE.Float32BufferAttribute(scales, 1));
+  geom.setAttribute('aOpacity', new THREE.Float32BufferAttribute(opacities, 1));
+  geom.computeBoundingSphere();
+
+  const focalPx = Math.max(window.innerWidth, window.innerHeight) * 0.62;
+
+  const splatMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uFocal: { value: focalPx }
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 aColor;
+      attribute float aScale;
+      attribute float aOpacity;
+      uniform float uFocal;
+      varying vec3 vColor;
+      varying float vOpacity;
+
+      void main() {
+        vColor = aColor;
+        vOpacity = aOpacity;
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        float dist = max(0.35, -mvPosition.z);
+        // Overlapping surfel disk size: eliminates gaps between dots while staying crisp!
+        gl_PointSize = clamp((aScale * uFocal) / dist, 3.8, 12.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec3 vColor;
+      varying float vOpacity;
+
+      void main() {
+        vec2 coord = (gl_PointCoord - vec2(0.5)) * 2.0;
+        float r2 = dot(coord, coord);
+        if (r2 > 1.0) discard;
+
+        // Solid flat-top surfel core (r2 < 0.55 is 100% solid, smooth edge feathering on rim)
+        float rim = 1.0 - smoothstep(0.55, 1.0, r2);
+        float alpha = vOpacity * rim;
+        if (alpha < 0.25) discard;
+
+        gl_FragColor = vec4(vColor, alpha);
+      }
+    `,
+    transparent: true,
+    depthTest: true,
+    depthWrite: true
+  });
+
+  const points = new THREE.Points(geom, splatMaterial);
+  points.name = 'SLAMSurfelCloud_3D';
+  return points;
+}
+
+/**
+ * Creates the White 3D Wireframe Camera Frustum Pyramid + Pink Optical Center Dot (`0xff2a85`)
+ * and Cyan 3D Camera Trajectory Line (`0x38bdf8`).
+ */
+function createSlamTrajectoryAndFrustumGroup(slamTelemetry) {
+  const group = new THREE.Group();
+  group.name = 'SLAM_TrajectoryAndFrustum';
+
+  if (Array.isArray(slamTelemetry?.trajectory) && slamTelemetry.trajectory.length >= 2) {
+    const pts = slamTelemetry.trajectory.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+    const trajGeom = new THREE.BufferGeometry().setFromPoints(pts);
+    const trajMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, linewidth: 2 });
+    const trajLine = new THREE.Line(trajGeom, trajMat);
+    group.add(trajLine);
+  }
+
+  const pose = slamTelemetry?.final_camera_pose;
+  if (pose && Array.isArray(pose.position)) {
+    const frustum = new THREE.Group();
+    const fZ = -0.34;
+    const fW = 0.21;
+    const fH = 0.15;
+    const verts = new Float32Array([
+      0, 0, 0, -fW, -fH, fZ,
+      0, 0, 0,  fW, -fH, fZ,
+      0, 0, 0,  fW,  fH, fZ,
+      0, 0, 0, -fW,  fH, fZ,
+      -fW, -fH, fZ,  fW, -fH, fZ,
+       fW, -fH, fZ,  fW,  fH, fZ,
+       fW,  fH, fZ, -fW,  fH, fZ,
+      -fW,  fH, fZ, -fW, -fH, fZ
+    ]);
+    const lineGeom = new THREE.BufferGeometry();
+    lineGeom.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.92 });
+    frustum.add(new THREE.LineSegments(lineGeom, lineMat));
+
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.03, 12, 12),
+      new THREE.MeshBasicMaterial({ color: 0xff2a85 })
+    );
+    frustum.add(dot);
+
+    frustum.position.set(pose.position[0], pose.position[1], pose.position[2]);
+    frustum.rotation.order = 'YXZ';
+    frustum.rotation.y = pose.yaw || 0;
+    frustum.rotation.x = pose.pitch || 0;
+    group.add(frustum);
+  }
+
+  return group;
+}
+
+/**
+ * Builds the finalized 3D Solid Surface + Overlapping Surfel SLAM Scene.
+ */
+export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
+  const rootGroup = new THREE.Group();
+  rootGroup.name = 'NammaSpace_3DSlamScene';
+  const interactableMeshes = [];
+
+  pathfinder.clearObstacles();
+
+  const dims = sceneGraph.room_dimensions || {
+    width_m: 3.6,
+    depth_m: 3.2,
+    height_m: 2.65,
+    floor_area_m2: 11.5,
+    min_x: -1.8,
+    max_x: 1.8,
+    min_z: -1.6,
+    max_z: 1.6,
+    angular_coverage_deg: 58,
+    coverage_percent: 100
+  };
+
+  const cx = (dims.min_x + dims.max_x) / 2;
+  const cz = (dims.min_z + dims.max_z) / 2;
+  const span = Math.max(5.5, Math.max(dims.width_m, dims.depth_m) * 1.45);
+
+  // 1. Subtle Dark Studio Metric Ground Plane & Grid
+  const floorPlane = new THREE.Mesh(
+    new THREE.PlaneGeometry(span, span),
+    new THREE.MeshStandardMaterial({
+      color: 0x121318,
+      roughness: 0.95,
+      metalness: 0.04
+    })
+  );
+  floorPlane.rotation.x = -Math.PI / 2;
+  floorPlane.position.set(cx, -0.01, cz);
+  floorPlane.receiveShadow = true;
+  floorPlane.name = 'SlamFloorGrid';
+  rootGroup.add(floorPlane);
+  interactableMeshes.push(floorPlane);
+
+  const gridHelper = new THREE.GridHelper(
+    span,
+    Math.round(span * 3),
+    0x2dd4bf,
+    0x232530
+  );
+  gridHelper.position.set(cx, 0.0, cz);
+  gridHelper.material.opacity = 0.22;
+  gridHelper.material.transparent = true;
+  rootGroup.add(gridHelper);
+
+  // 2. Solid 3D Depth-Relief Surface Keyframe Meshes (Eliminates gaps/dots!)
+  for (const sm of sceneGraph.surface_meshes || []) {
+    if (!sm.positions || !sm.indices || sm.indices.length === 0) continue;
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(sm.positions, 3));
+    if (sm.uvs && sm.uvs.length > 0) {
+      geom.setAttribute('uv', new THREE.Float32BufferAttribute(sm.uvs, 2));
+    }
+    geom.setIndex(sm.indices);
+    geom.computeVertexNormals();
+
+    const tex = await loadHighResTexture(sm.image_base64);
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex || null,
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: true
+    });
+
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.name = sm.id || 'SolidDepthSurface';
+    rootGroup.add(mesh);
+    interactableMeshes.push(mesh);
+  }
+
+  // 3. Dense Overlapping 3D Surfel Cloud (`gaussian_splats`)
+  if (sceneGraph.gaussian_splats && sceneGraph.gaussian_splats.count > 0) {
+    const splatCloud = create3DGaussianSplatCloud(sceneGraph.gaussian_splats);
+    if (splatCloud) {
+      splatCloud.renderOrder = 2;
+      rootGroup.add(splatCloud);
+    }
+  }
+
+  // 4. Cyan 3D Camera Trajectory Line + White Wireframe Camera Frustum (`slam_telemetry`)
+  if (sceneGraph.slam_telemetry) {
+    const slamVis = createSlamTrajectoryAndFrustumGroup(sceneGraph.slam_telemetry);
+    slamVis.renderOrder = 3;
+    rootGroup.add(slamVis);
+  }
+
+  // 5. Register Scanned 3D Obstacles in A* Pathfinder
+  for (const obs of sceneGraph.obstacles || []) {
+    pathfinder.addObstacleBox(
+      obs.x - 0.32,
+      obs.z - 0.32,
+      obs.x + 0.32,
+      obs.z + 0.32,
+      0.16,
+      obs.label || obs.class_name
+    );
+  }
+
+  scene.add(rootGroup);
+  return { rootGroup, interactableMeshes, roomDimensions: dims };
+}
