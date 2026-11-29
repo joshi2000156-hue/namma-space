@@ -422,6 +422,34 @@ export function buildReconstructionReportData(sceneGraph = {}, captureSummary = 
         reason: ad.reason || ''
       };
     })(),
+    corridor: (() => {
+      const ta = sg.turn_analysis || {};
+      const cg = sg.corridor_graph || {};
+      const nd = sg.nav_diagnostics || {};
+      const bounds = nd.bounds || null;
+      return {
+        reliablePoses: ta.reliable_pose_count ?? (Array.isArray(sg.pose_history) ? sg.pose_history.length : 'N/A'),
+        walkingTurns: ta.turn_count ?? 'N/A',
+        cameraPivots: ta.pivot_count ?? 'N/A',
+        turnSummary:
+          Array.isArray(ta.walking_turns) && ta.walking_turns.length > 0
+            ? ta.walking_turns.map((t) => `${t.signed_angle_deg}° (conf ${t.confidence})`).join(', ')
+            : 'None detected',
+        graphNodes: cg.node_count ?? 'N/A',
+        graphEdges: cg.edge_count ?? 'N/A',
+        walkableComponents: nd.connectedWalkableComponents ?? 'N/A',
+        unknownPct: typeof nd.unknownPct === 'number' ? `${nd.unknownPct}%` : 'N/A',
+        gridBounds: bounds
+          ? `X[${bounds.minX}, ${bounds.maxX}] Z[${bounds.minZ}, ${bounds.maxZ}] (origin ${bounds.originX}, ${bounds.originZ})`
+          : 'Unavailable',
+        playerSpawnValid:
+          typeof nd.playerSpawnValid === 'boolean'
+            ? nd.playerSpawnValid
+              ? `Valid (${nd.playerSpawn?.join(', ')})`
+              : 'Invalid / Unwalkable'
+            : 'Unavailable'
+      };
+    })(),
     roomEstimation: {
       widthM:
         typeof bounds.width_m === 'number'
@@ -518,6 +546,18 @@ export function formatReconstructionReportHtml(reportData) {
         <div><span>Regularization / Walls</span><strong>${escapeHtml(r.alignment.regularizationApplied)} / ${escapeHtml(r.alignment.wallSnapping)}</strong></div>
       </div>
       ${r.alignment.reason ? `<p class="recon-scale-note">${escapeHtml(r.alignment.reason)}</p>` : ''}
+    </div>
+    <div class="recon-report-section">
+      <h4>Corridor &amp; Navigation Diagnostics</h4>
+      <div class="recon-report-grid">
+        <div><span>Reliable Poses</span><strong>${escapeHtml(r.corridor.reliablePoses)}</strong></div>
+        <div><span>Walking Turns / Pivots</span><strong>${escapeHtml(r.corridor.walkingTurns)} / ${escapeHtml(r.corridor.cameraPivots)}</strong></div>
+        <div><span>Corridor Nodes / Edges</span><strong>${escapeHtml(r.corridor.graphNodes)} / ${escapeHtml(r.corridor.graphEdges)}</strong></div>
+        <div><span>Walkable Regions / Unknown</span><strong>${escapeHtml(r.corridor.walkableComponents)} / ${escapeHtml(r.corridor.unknownPct)}</strong></div>
+        <div><span>Player Spawn</span><strong>${escapeHtml(r.corridor.playerSpawnValid)}</strong></div>
+        <div><span>Detected Turns</span><strong>${escapeHtml(r.corridor.turnSummary)}</strong></div>
+        <div class="recon-report-wide"><span>Nav Grid Bounds</span><strong>${escapeHtml(r.corridor.gridBounds)}</strong></div>
+      </div>
     </div>
     <div class="recon-report-section">
       <h4>Room Estimation &amp; Scale</h4>

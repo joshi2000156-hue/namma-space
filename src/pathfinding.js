@@ -89,10 +89,12 @@ export class IndoorPathfinder {
    * @param {number} depthMeters Total floor depth in meters (Z axis: -depth/2 to +depth/2)
    * @param {number} cellSize Grid resolution in meters (default 0.25m per cell)
    */
-  constructor(widthMeters = 24, depthMeters = 18, cellSize = 0.25) {
+  constructor(widthMeters = 24, depthMeters = 18, cellSize = 0.25, originX = 0, originZ = 0) {
     this.widthMeters = widthMeters;
     this.depthMeters = depthMeters;
     this.cellSize = cellSize;
+    this.originX = Number.isFinite(originX) ? originX : 0;
+    this.originZ = Number.isFinite(originZ) ? originZ : 0;
 
     this.cols = Math.ceil(widthMeters / cellSize);
     this.rows = Math.ceil(depthMeters / cellSize);
@@ -129,7 +131,7 @@ export class IndoorPathfinder {
    * preserving object identity for external references (e.g. MapEditor2D).
    * Initializes all cells to UNKNOWN (2) so unobserved space is never assumed FREE.
    */
-  resetForDimensions(widthMeters, depthMeters, cellSize = this.cellSize) {
+  resetForDimensions(widthMeters, depthMeters, cellSize = this.cellSize, originX = 0, originZ = 0) {
     if (!Number.isFinite(widthMeters) || widthMeters <= 0) {
       throw new RangeError(`Invalid widthMeters: ${widthMeters}`);
     }
@@ -143,6 +145,8 @@ export class IndoorPathfinder {
     this.widthMeters = widthMeters;
     this.depthMeters = depthMeters;
     this.cellSize = cellSize;
+    this.originX = Number.isFinite(originX) ? originX : 0;
+    this.originZ = Number.isFinite(originZ) ? originZ : 0;
     this.cols = Math.ceil(widthMeters / cellSize);
     this.rows = Math.ceil(depthMeters / cellSize);
 
@@ -428,8 +432,8 @@ export class IndoorPathfinder {
    * Returns { col, row, outOfBounds } — callers MUST check outOfBounds.
    */
   worldToGrid(x, z) {
-    const col = Math.floor((x + this.widthMeters / 2) / this.cellSize);
-    const row = Math.floor((z + this.depthMeters / 2) / this.cellSize);
+    const col = Math.floor(((x - (this.originX || 0)) + this.widthMeters / 2) / this.cellSize);
+    const row = Math.floor(((z - (this.originZ || 0)) + this.depthMeters / 2) / this.cellSize);
     const outOfBounds = col < 0 || col >= this.cols || row < 0 || row >= this.rows;
     return {
       col: Math.max(0, Math.min(this.cols - 1, col)),
@@ -442,8 +446,8 @@ export class IndoorPathfinder {
    * Convert grid (col, row) back to world (x, z) in meters
    */
   gridToWorld(col, row) {
-    const x = (col + 0.5) * this.cellSize - this.widthMeters / 2;
-    const z = (row + 0.5) * this.cellSize - this.depthMeters / 2;
+    const x = (this.originX || 0) + (col + 0.5) * this.cellSize - this.widthMeters / 2;
+    const z = (this.originZ || 0) + (row + 0.5) * this.cellSize - this.depthMeters / 2;
     return { x, z };
   }
 
@@ -454,8 +458,10 @@ export class IndoorPathfinder {
   addObstacleBox(minX, minZ, maxX, maxZ, inflateMeters = 0.32, label = 'Obstacle') {
     const halfW = this.widthMeters / 2;
     const halfD = this.depthMeters / 2;
-    if (maxX + inflateMeters < -halfW || minX - inflateMeters > halfW ||
-        maxZ + inflateMeters < -halfD || minZ - inflateMeters > halfD) {
+    const ox = this.originX || 0;
+    const oz = this.originZ || 0;
+    if (maxX + inflateMeters < ox - halfW || minX - inflateMeters > ox + halfW ||
+        maxZ + inflateMeters < oz - halfD || minZ - inflateMeters > oz + halfD) {
       return false;
     }
 
@@ -770,4 +776,160 @@ export class IndoorPathfinder {
     }
     return true;
   }
+
+  /**
+   * Marks OCCUPIED cells from dense vertical wall/obstacle points in [minH, maxH] above floorY.
+   * Preserves doorway openings (points only above maxH or sparse) and never marks UNKNOWN
+   * cells as OCCUPIED solely due to missing floor.
+   */
+  markWallObstaclesFromPoints(positionsFlat, floorY = 0.0, minH = 0.28, maxH = 1.75, minDensity = 5) {
+    if (!positionsFlat || positionsFlat.length < 3) return 0;
+    const wallCounts = new Uint16Array(this.cols * this.rows);
+    for (let i = 0; i < positionsFlat.length; i += 3) {
+      const x = positionsFlat[i];
+      const y = positionsFlat[i + 1];
+      const z = positionsFlat[i + 2];
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      const h = y - floorY;
+      if (h < minH || h > maxH) continue;
+      const g = this.worldToGrid(x, z);
+      if (!g.outOfBounds) {
+        const idx = g.row * this.cols + g.col;
+        if (wallCounts[idx] < 65535) wallCounts[idx]++;
+      }
+    }
+
+    let marked = 0;
+    for (let idx = 0; idx < wallCounts.length; idx++) {
+      if (wallCounts[idx] >= minDensity && this.sourceGrid[idx] !== CELL_SOURCE.MANUAL_FREE) {
+        this.grid[idx] = CELL_STATE.OCCUPIED;
+        this.sourceGrid[idx] = CELL_SOURCE.AUTO_OBSTACLE;
+        marked++;
+      }
+    }
+    this.snapshotAutoLayer();
+    return marked;
+  }
+
+  /**
+   * Returns grid coverage & connected walkable component stats.
+   */
+  getGridStats() {
+    const total = Math.max(1, this.grid.length);
+    let free = 0;
+    let occ = 0;
+    let unk = 0;
+    for (let i = 0; i < this.grid.length; i++) {
+      if (this.grid[i] === CELL_STATE.FREE) free++;
+      else if (this.grid[i] === CELL_STATE.OCCUPIED) occ++;
+      else unk++;
+    }
+
+    // Connected walkable components (4-connected FREE cells)
+    const visited = new Uint8Array(this.grid.length);
+    let components = 0;
+    for (let i = 0; i < this.grid.length; i++) {
+      if (this.grid[i] !== CELL_STATE.FREE || visited[i]) continue;
+      components++;
+      const stack = [i];
+      visited[i] = 1;
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        const r = Math.floor(cur / this.cols);
+        const c = cur % this.cols;
+        const nbs = [
+          r > 0 ? cur - this.cols : -1,
+          r + 1 < this.rows ? cur + this.cols : -1,
+          c > 0 ? cur - 1 : -1,
+          c + 1 < this.cols ? cur + 1 : -1
+        ];
+        for (const nb of nbs) {
+          if (nb >= 0 && !visited[nb] && this.grid[nb] === CELL_STATE.FREE) {
+            visited[nb] = 1;
+            stack.push(nb);
+          }
+        }
+      }
+    }
+
+    const ox = this.originX || 0;
+    const oz = this.originZ || 0;
+    return {
+      freeCount: free,
+      occupiedCount: occ,
+      unknownCount: unk,
+      freePct: Number(((100 * free) / total).toFixed(1)),
+      occupiedPct: Number(((100 * occ) / total).toFixed(1)),
+      unknownPct: Number(((100 * unk) / total).toFixed(1)),
+      connectedWalkableComponents: components,
+      bounds: {
+        originX: ox,
+        originZ: oz,
+        minX: Number((ox - this.widthMeters / 2).toFixed(2)),
+        maxX: Number((ox + this.widthMeters / 2).toFixed(2)),
+        minZ: Number((oz - this.depthMeters / 2).toFixed(2)),
+        maxZ: Number((oz + this.depthMeters / 2).toFixed(2))
+      }
+    };
+  }
+}
+
+/**
+ * Generates turn-by-turn navigation instructions from a validated XZ path.
+ */
+export function computeRouteInstructions(pathPoints = []) {
+  if (!Array.isArray(pathPoints) || pathPoints.length < 2) return [];
+  const instructions = [];
+  for (let i = 0; i < pathPoints.length - 1; i++) {
+    const a = pathPoints[i];
+    const b = pathPoints[i + 1];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.05) continue;
+
+    if (i === 0) {
+      instructions.push({
+        type: 'straight',
+        text: `Continue straight (${dist.toFixed(1)} m)`,
+        distance_m: Number(dist.toFixed(2)),
+        position: { x: a.x, z: a.z }
+      });
+    } else {
+      const prev = pathPoints[i - 1];
+      const pdx = a.x - prev.x;
+      const pdz = a.z - prev.z;
+      const pLen = Math.hypot(pdx, pdz);
+      if (pLen > 0.05) {
+        const cross = pdx * dz - pdz * dx;
+        const dot = pdx * dx + pdz * dz;
+        const angDeg = (Math.atan2(cross, dot) * 180) / Math.PI;
+        if (Math.abs(angDeg) >= 22) {
+          const dir = angDeg > 0 ? 'Turn right' : 'Turn left';
+          instructions.push({
+            type: angDeg > 0 ? 'turn_right' : 'turn_left',
+            angle_deg: Number(angDeg.toFixed(1)),
+            text: `${dir} (${Math.abs(angDeg).toFixed(0)}°) and walk ${dist.toFixed(1)} m`,
+            distance_m: Number(dist.toFixed(2)),
+            position: { x: a.x, z: a.z }
+          });
+        } else {
+          instructions.push({
+            type: 'straight',
+            text: `Continue straight (${dist.toFixed(1)} m)`,
+            distance_m: Number(dist.toFixed(2)),
+            position: { x: a.x, z: a.z }
+          });
+        }
+      }
+    }
+  }
+  const last = pathPoints[pathPoints.length - 1];
+  instructions.push({
+    type: 'arrive',
+    text: 'Destination ahead',
+    distance_m: 0,
+    position: { x: last.x, z: last.z }
+  });
+  return instructions;
 }

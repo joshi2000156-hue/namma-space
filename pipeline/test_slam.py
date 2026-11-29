@@ -431,5 +431,78 @@ class TestSlamPipeline(unittest.TestCase):
         np.testing.assert_allclose(Q_d, sparse)
 
 
+    def test_phase27b_corridor_turns_pivots_sidelook_and_poor_tracking(self):
+        import corridor_nav
+
+        def make_poses(pts_xz, yaws=None, conf=0.9, trans=0.25, rot=0.0):
+            poses = []
+            for i, (x, z) in enumerate(pts_xz):
+                poses.append({
+                    "frame_id": i,
+                    "position": [float(x), 1.4, float(z)],
+                    "yaw_deg": float(yaws[i]) if yaws else 0.0,
+                    "pitch_deg": 0.0,
+                    "roll_deg": 0.0,
+                    "tracking_confidence": conf,
+                    "translation_m": trans,
+                    "rot_deg": rot,
+                    "parallax_px": 6.0,
+                    "reliable": conf >= 0.45,
+                })
+            return poses
+
+        # A. Straight hallway (0 turns, 1 corridor edge)
+        straight = [(0.0, -0.25 * i) for i in range(16)]
+        ta_a = corridor_nav.analyze_pose_history_and_turns(make_poses(straight))
+        cg_a = corridor_nav.build_corridor_graph(make_poses(straight), ta_a)
+        self.assertEqual(ta_a["turn_count"], 0)
+        self.assertEqual(cg_a["edge_count"], 1)
+        self.assertGreater(cg_a["edges"][0]["length_m"], 3.0)
+
+        # B. L-shaped hallway (1 ~90-deg turn)
+        l_pts = [(0.0, -0.25 * i) for i in range(10)] + [(0.25 * j, -2.25) for j in range(1, 10)]
+        ta_b = corridor_nav.analyze_pose_history_and_turns(make_poses(l_pts))
+        cg_b = corridor_nav.build_corridor_graph(make_poses(l_pts), ta_b)
+        self.assertEqual(ta_b["turn_count"], 1)
+        self.assertAlmostEqual(abs(ta_b["walking_turns"][0]["signed_angle_deg"]), 90.0, delta=15.0)
+        self.assertEqual(cg_b["edge_count"], 2)
+
+        # C. Acute / obtuse bend (~55 deg)
+        ang = np.radians(55.0)
+        acute_pts = [(0.0, -0.25 * i) for i in range(10)] + [
+            (0.25 * j * np.sin(ang), -2.25 - 0.25 * j * np.cos(ang)) for j in range(1, 10)
+        ]
+        ta_c = corridor_nav.analyze_pose_history_and_turns(make_poses(acute_pts))
+        self.assertEqual(ta_c["turn_count"], 1)
+        self.assertAlmostEqual(abs(ta_c["walking_turns"][0]["signed_angle_deg"]), 55.0, delta=15.0)
+
+        # E. Multiple-turn hallway (3 successive bends)
+        multi = (
+            [(0.0, -0.25 * i) for i in range(8)]
+            + [(0.25 * j, -1.75) for j in range(1, 8)]
+            + [(1.75, -1.75 - 0.25 * k) for k in range(1, 8)]
+            + [(1.75 - 0.25 * m, -3.5) for m in range(1, 8)]
+        )
+        ta_e = corridor_nav.analyze_pose_history_and_turns(make_poses(multi))
+        self.assertGreaterEqual(ta_e["turn_count"], 3)
+
+        # F. Camera pivot (rotation without translation -> 0 walking turns, >= 1 pivot)
+        pivot_poses = make_poses([(0.0, 0.0)] * 10, yaws=[i * 12.0 for i in range(10)], trans=0.01, rot=12.0)
+        ta_f = corridor_nav.analyze_pose_history_and_turns(pivot_poses)
+        self.assertEqual(ta_f["turn_count"], 0)
+        self.assertGreaterEqual(ta_f["pivot_count"], 5)
+
+        # G. Side-looking movement (yaw fixed at 0 while walking an L-shape)
+        ta_g = corridor_nav.analyze_pose_history_and_turns(make_poses(l_pts, yaws=[0.0] * len(l_pts)))
+        self.assertEqual(ta_g["turn_count"], 1)
+        self.assertEqual(ta_g["walking_turns"][0]["classification"], "walking_turn")
+
+        # H. Poor tracking (low-confidence poses rejected)
+        poor = make_poses(l_pts, conf=0.2)
+        ta_h = corridor_nav.analyze_pose_history_and_turns(poor)
+        self.assertEqual(ta_h["reliable_pose_count"], 0)
+        self.assertEqual(ta_h["turn_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

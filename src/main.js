@@ -15,7 +15,7 @@ import { PointerLockControls } from 'three/addons/controls/PointerLockControls.j
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
 
-import { IndoorPathfinder } from './pathfinding.js';
+import { IndoorPathfinder, computeRouteInstructions } from './pathfinding.js';
 import {
   DEFAULT_POIS,
   buildDefaultDigitalTwin,
@@ -471,11 +471,13 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
 
   const dims = sceneGraph.room_dimensions;
 
-  // Resize pathfinder in-place to match reconstructed room dimensions (preserving object identity)
+  // Resize pathfinder in-place to match reconstructed room dimensions & center origin
   const padM = 2.0; // padding around room bounds
   const roomW = Math.max(5, (dims.max_x - dims.min_x) + padM * 2);
   const roomD = Math.max(5, (dims.max_z - dims.min_z) + padM * 2);
-  pathfinder.resetForDimensions(roomW, roomD, 0.25);
+  const cx = Number(((dims.min_x + dims.max_x) / 2).toFixed(2)) || 0;
+  const cz = Number(((dims.min_z + dims.max_z) / 2).toFixed(2)) || 0;
+  pathfinder.resetForDimensions(roomW, roomD, 0.25, cx, cz);
 
   const built = await buildFinalized3DScene(sceneGraph, scene, pathfinder);
   syncManualObstaclesTo3D();
@@ -494,12 +496,39 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
     savePois();
   }
 
-  const cx = Number(((dims.min_x + dims.max_x) / 2).toFixed(2)) || 0;
-  const cz = Number(((dims.min_z + dims.max_z) / 2).toFixed(2)) || -1.5;
+  // Initialize player at the first reliable observed camera position or nearest walkable cell
+  const firstPose =
+    (Array.isArray(sceneGraph.pose_history) && sceneGraph.pose_history.find((p) => p.reliable !== false)?.position) ||
+    (Array.isArray(sceneGraph.trajectory) && sceneGraph.trajectory[0]) ||
+    [cx, EYE_HEIGHT, cz];
+  const rawSpawnX = Number(firstPose[0]) || 0;
+  const rawSpawnZ = Number(firstPose[2]) || 0;
+  const spawnCell = pathfinder.worldToGrid(rawSpawnX, rawSpawnZ);
+  let playerSpawnValid = !spawnCell.outOfBounds && pathfinder.isWalkable(spawnCell.col, spawnCell.row);
+  let spawnX = rawSpawnX;
+  let spawnZ = rawSpawnZ;
+  if (!playerSpawnValid) {
+    const nearest = pathfinder.findNearestWalkableCell(spawnCell.col, spawnCell.row);
+    if (nearest) {
+      const w = pathfinder.gridToWorld(nearest.col, nearest.row);
+      spawnX = w.x;
+      spawnZ = w.z;
+      playerSpawnValid = true;
+    } else {
+      showToast('⚠️ No walkable floor cell found near camera start position.');
+    }
+  }
+  if (typeof pathfinder.getGridStats === 'function') {
+    sceneGraph.nav_diagnostics = {
+      ...pathfinder.getGridStats(),
+      playerSpawnValid,
+      playerSpawn: [Number(spawnX.toFixed(2)), Number(spawnZ.toFixed(2))]
+    };
+  }
 
-  // Position player near origin, hide avatar cylinder, and frame the 3D room from an oblique overview
+  // Position player at validated spawn, hide avatar cylinder, and frame the 3D room
   isFirstPerson = false;
-  playerPos.set(0, EYE_HEIGHT, 0.35);
+  playerPos.set(spawnX, EYE_HEIGHT, spawnZ);
   avatarGroup.position.set(playerPos.x, 0, playerPos.z);
   avatarGroup.visible = false;
   fitCameraToModel('iso');
@@ -1457,8 +1486,8 @@ function drawMinimap() {
   const scaleX = cw / pathfinder.widthMeters;
   const scaleZ = ch / pathfinder.depthMeters;
 
-  const toCanvasX = (wx) => (wx + pathfinder.widthMeters / 2) * scaleX;
-  const toCanvasY = (wz) => (wz + pathfinder.depthMeters / 2) * scaleZ;
+  const toCanvasX = (wx) => (wx - (pathfinder.originX || 0) + pathfinder.widthMeters / 2) * scaleX;
+  const toCanvasY = (wz) => (wz - (pathfinder.originZ || 0) + pathfinder.depthMeters / 2) * scaleZ;
 
   // Render occupancy grid cells (0=FREE, 1=OCCUPIED, 2=UNKNOWN)
   const cellW = cw / pathfinder.cols;

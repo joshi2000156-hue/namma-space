@@ -69,8 +69,10 @@ export class MapEditor2D {
     const ch = this.canvas.height;
     const baseScale = Math.min(cw / this.pathfinder.widthMeters, ch / this.pathfinder.depthMeters) * 0.9;
     const scale = baseScale * this.zoom;
-    const wx = (cx - cw / 2 - this.panX) / scale;
-    const wz = (cy - ch / 2 - this.panY) / scale;
+    const ox = this.pathfinder.originX || 0;
+    const oz = this.pathfinder.originZ || 0;
+    const wx = ox + (cx - cw / 2 - this.panX) / scale;
+    const wz = oz + (cy - ch / 2 - this.panY) / scale;
     return { wx, wz };
   }
 
@@ -79,9 +81,11 @@ export class MapEditor2D {
     const ch = this.canvas.height;
     const baseScale = Math.min(cw / this.pathfinder.widthMeters, ch / this.pathfinder.depthMeters) * 0.9;
     const scale = baseScale * this.zoom;
+    const ox = this.pathfinder.originX || 0;
+    const oz = this.pathfinder.originZ || 0;
     return {
-      x: cw / 2 + this.panX + wx * scale,
-      y: ch / 2 + this.panY + wz * scale,
+      x: cw / 2 + this.panX + (wx - ox) * scale,
+      y: ch / 2 + this.panY + (wz - oz) * scale,
       scale
     };
   }

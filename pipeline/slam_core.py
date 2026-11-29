@@ -28,9 +28,11 @@ import numpy as np
 try:
     from .scene_schema import SCHEMA_VERSION, validate_scene_graph
     from .spatial_analysis import analyze_structure
+    from .corridor_nav import analyze_pose_history_and_turns, build_corridor_graph
 except ImportError:
     from scene_schema import SCHEMA_VERSION, validate_scene_graph
     from spatial_analysis import analyze_structure
+    from corridor_nav import analyze_pose_history_and_turns, build_corridor_graph
 
 HFOV_DEG = 62.0
 CAM_HEIGHT_M = 1.40
@@ -134,6 +136,7 @@ class SlamSession:
         self.dist = 0.0
         self.trajectory = []
         self.yaw_history = []
+        self.pose_history = []
         self.last_telemetry = {}
 
     # ------------------------------------------------------------------ geometry helpers
@@ -432,6 +435,20 @@ class SlamSession:
         pitch = math.asin(float(np.clip(fv[1], -1, 1)))
         self.yaw_history.append(yaw)
         self.trajectory.append([round(float(pos_v[0]), 3), round(float(pos_v[1]), 3), round(float(pos_v[2]), 3)])
+        roll_rad = math.atan2(float(self.R_w[1, 0]), float(self.R_w[1, 1]))
+        t_conf = float(self.last_telemetry.get("tracking_confidence", 1.0))
+        self.pose_history.append({
+            "frame_id": int(self.n - 1),
+            "position": [round(float(pos_v[0]), 3), round(float(pos_v[1]), 3), round(float(pos_v[2]), 3)],
+            "yaw_deg": round(math.degrees(yaw), 2),
+            "pitch_deg": round(math.degrees(pitch), 2),
+            "roll_deg": round(math.degrees(roll_rad), 2),
+            "tracking_confidence": round(t_conf, 3),
+            "translation_m": round(float(self.last_telemetry.get("translation_m", 0.0)), 3),
+            "rot_deg": round(float(self.last_telemetry.get("rot_deg", 0.0)), 2),
+            "parallax_px": round(float(self.last_telemetry.get("parallax_px", 0.0)), 2),
+            "reliable": bool(t_conf >= 0.45),
+        })
 
         out = {
             "pos": pos_v,
@@ -1365,6 +1382,8 @@ def process_scan(S, payload: dict) -> dict:
         Pm, T, alignment_diagnostics = regularize_room_with_diagnostics(Pm)
         if alignment_diagnostics["regularization_applied"]:
             sess.trajectory = [[round(float(v), 3) for v in T(np.array([p]))[0]] for p in sess.trajectory]
+            for ph in sess.pose_history:
+                ph["position"] = [round(float(v), 3) for v in T(np.array([ph["position"]]))[0]]
             raw_dets = [{**d, **dict(zip(("x", "y", "z"), [float(v) for v in T(np.array([[d["x"], d["y"], d["z"]]]))[0]]))} for d in raw_dets]
             regularization_confidence = "applied"
         else:
@@ -1459,6 +1478,8 @@ def process_scan(S, payload: dict) -> dict:
     S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
     surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
     pose_consistency = analyze_pose_consistency(sess.trajectory, frame_confs)
+    turn_analysis = analyze_pose_history_and_turns(sess.pose_history)
+    corridor_graph = build_corridor_graph(sess.pose_history, turn_analysis, Pm)
 
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
@@ -1476,6 +1497,9 @@ def process_scan(S, payload: dict) -> dict:
         "gaussian_splat_count": n_pts,
         "distance_travelled_m": round(sess.dist, 2),
         "trajectory": sess.trajectory,
+        "pose_history": sess.pose_history,
+        "turn_analysis": turn_analysis,
+        "corridor_graph": corridor_graph,
         "slam_telemetry": {
             "total_map_points": n_pts,
             "distance_travelled_m": round(sess.dist, 2),

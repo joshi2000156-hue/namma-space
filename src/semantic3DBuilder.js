@@ -374,6 +374,23 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
       );
     }
   }
+  if (typeof pathfinder.markWallObstaclesFromPoints === 'function' && sceneGraph.gaussian_splats?.positions?.length >= 3) {
+    pathfinder.markWallObstaclesFromPoints(sceneGraph.gaussian_splats.positions, 0.0, 0.28, 1.75, 5);
+  }
+  const poseRecs = Array.isArray(sceneGraph.pose_history) && sceneGraph.pose_history.length > 0
+    ? sceneGraph.pose_history.filter((p) => p.reliable !== false).map((p) => p.position)
+    : (sceneGraph.trajectory || []);
+  for (const pos of poseRecs) {
+    if (!Array.isArray(pos) || pos.length < 3) continue;
+    const g = pathfinder.worldToGrid(pos[0], pos[2]);
+    if (!g.outOfBounds) {
+      const idx = g.row * pathfinder.cols + g.col;
+      if (pathfinder.grid[idx] === 2) {
+        pathfinder.grid[idx] = 0;
+        if (pathfinder.sourceGrid) pathfinder.sourceGrid[idx] = 3;
+      }
+    }
+  }
 
   // Only physical floor-standing furniture classes become navigation obstacles
   const FURNITURE_HALF_SIZE = {

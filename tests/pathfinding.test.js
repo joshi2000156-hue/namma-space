@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { IndoorPathfinder, CELL_STATE } from '../src/pathfinding.js';
+import { IndoorPathfinder, CELL_STATE, computeRouteInstructions } from '../src/pathfinding.js';
 import { validateSceneGraph, isSceneUsable, countNonFinitePositions } from '../src/types/sceneSchema.js';
 
 test('1. Straight path on empty grid', () => {
@@ -157,4 +157,59 @@ test('14. Narrow passage between obstacles is navigated safely', () => {
   const res = pf.findPathWithStatus(-3, 0, 3, 0);
   assert.equal(res.status, 'ok');
   assert.ok(res.waypoints.length >= 2);
+});
+
+
+test('15. Phase 2.7B: Coordinate offset originX/originZ, doorway preservation, disconnected corridors & route instructions', () => {
+  // Coordinate offset (Case K): hallway centered at (12.5, -8.0)
+  const pf = new IndoorPathfinder(6, 10, 0.25, 12.5, -8.0);
+  pf.markAllUnknown();
+
+  // Floor points along an L-shaped corridor inside offset bounds
+  const floorPts = [];
+  for (let z = -12.0; z <= -4.0; z += 0.15) {
+    for (let x = 11.8; x <= 13.2; x += 0.15) {
+      floorPts.push(x, 0.0, z);
+    }
+  }
+  pf.markObservedFloorFromPoints(floorPts, 0.0, 0.24, 2);
+
+  // World <-> grid inverse check
+  const g = pf.worldToGrid(12.5, -11.5);
+  assert.equal(g.outOfBounds, false);
+  const w = pf.gridToWorld(g.col, g.row);
+  assert.ok(Math.abs(w.x - 12.5) <= 0.13);
+  assert.ok(Math.abs(w.z - (-11.5)) <= 0.13);
+
+  // Doorway header points above 1.8m (y = 2.0m) must NOT block the doorway at z = -8.0 (Case I)
+  const doorHeaderPts = [];
+  for (let x = 11.8; x <= 13.2; x += 0.1) {
+    for (let k = 0; k < 10; k++) {
+      doorHeaderPts.push(x, 2.0, -8.0);
+    }
+  }
+  pf.markWallObstaclesFromPoints(doorHeaderPts, 0.0, 0.28, 1.75, 5);
+  const pathThroughDoor = pf.findPath(12.5, -4.5, 12.5, -11.5);
+  assert.ok(pathThroughDoor.length >= 2);
+
+  // Disconnected corridor separated by UNKNOWN/OCCUPIED (Case J)
+  const pfDisc = new IndoorPathfinder(10, 10, 0.25, 0, 0);
+  pfDisc.markAllUnknown();
+  const c1 = [], c2 = [];
+  for (let z = -3; z <= 3; z += 0.15) {
+    c1.push(-2.5, 0.0, z, -2.4, 0.0, z);
+    c2.push(2.5, 0.0, z, 2.4, 0.0, z);
+  }
+  pfDisc.markObservedFloorFromPoints([...c1, ...c2], 0.0, 0.24, 2);
+  assert.equal(pfDisc.getGridStats().connectedWalkableComponents, 2);
+  assert.equal(pfDisc.findPath(-2.5, 0, 2.5, 0).length, 0);
+
+  // Turn-by-turn route instructions
+  const instr = computeRouteInstructions([
+    { x: 0, z: 0 },
+    { x: 0, z: -3 },
+    { x: 3, z: -3 }
+  ]);
+  assert.ok(instr.some((s) => s.type === 'turn_right' || s.type === 'turn_left'));
+  assert.equal(instr[instr.length - 1].type, 'arrive');
 });
