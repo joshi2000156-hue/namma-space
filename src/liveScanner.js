@@ -506,6 +506,7 @@ export class LiveGuidedScanner {
   }
 
   _updateVisualOdometry() {
+    if (this.hasBackendDepth) return; // Backend 6-DoF SLAM owns pose once active
     if (!this.video || this.video.readyState < 2) return;
     this.flowCtx.drawImage(this.video, 0, 0, 64, 48);
     const rgba = this.flowCtx.getImageData(0, 0, 64, 48).data;
@@ -556,7 +557,8 @@ export class LiveGuidedScanner {
   }
 
   async _pollBackendSlamDepth(nowMs) {
-    if (this.backendBusy || nowMs - this.lastBackendCallMs < 210) return;
+    const minInterval = this.adaptivePollMs || 210;
+    if (this.backendBusy || nowMs - this.lastBackendCallMs < minInterval) return;
     if (!this.video || this.video.readyState < 2) return;
 
     this.lastBackendCallMs = nowMs;
@@ -570,18 +572,29 @@ export class LiveGuidedScanner {
     this.backendBusy = true;
 
     try {
-      this.captureCtx.drawImage(this.video, 0, 0, 384, 288);
-      const snapshotRgba = new Uint8ClampedArray(this.captureCtx.getImageData(0, 0, 384, 288).data);
-      const dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.75);
+      const vw = this.video.videoWidth || 384;
+      const vh = this.video.videoHeight || 288;
+      const capW = 384;
+      const capH = Math.max(160, Math.round((capW * vh) / vw) & ~1);
+      if (this.captureCanvas.width !== capW || this.captureCanvas.height !== capH) {
+        this.captureCanvas.width = capW;
+        this.captureCanvas.height = capH;
+      }
+      this.captureCtx.drawImage(this.video, 0, 0, capW, capH);
+      const dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.78);
       const isFirstFrame = !this.hasBackendDepth;
+      this.frameSeq = (this.frameSeq || 0) + 1;
+      const seq = this.frameSeq;
 
-      const resp = await fetch('/api/slam-depth', {
+      const resp = await fetch(`${API_BASE}/api/slam-depth`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         priority: 'low',
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(4000),
         body: JSON.stringify({
           image_base64: dataUrl,
+          frame_seq: seq,
+          timestamp_ms: Math.round(nowMs),
           wall_dist_m: this.wallDistM,
           grid_w: GRID_W,
           grid_h: GRID_H,
@@ -593,8 +606,32 @@ export class LiveGuidedScanner {
         this.backendRetryAfterMs = 0;
         const data = await resp.json();
 
+        // Reject out-of-order responses
+        if (typeof data.frame_seq === 'number' && data.frame_seq < (this.lastAppliedSeq || 0)) {
+          return;
+        }
+        if (typeof data.frame_seq === 'number') {
+          this.lastAppliedSeq = data.frame_seq;
+        }
+        if (typeof data.latency_ms === 'number') {
+          this.adaptivePollMs = Math.max(180, Math.min(600, Math.round(data.latency_ms * 1.15)));
+        }
+
+        const reason = data.telemetry?.status_reason;
+        const statusMessages = {
+          tracking_stable: 'Tracking stable ✓',
+          tracking_weak: 'Tracking weak — move slower',
+          pure_rotation: 'Mostly rotation — step sideways/forward',
+          insufficient_texture: 'Low texture — aim at furniture/edges',
+          excessive_motion_jump: 'Too much motion — slow down',
+          reseeded_after_loss: 'Recovering tracking…',
+          initialized: 'Initialized ✓'
+        };
+
         if (data.tracking === false) {
-          if (this.sectorCountEl) this.sectorCountEl.textContent = 'Tracking lost — move slower / aim at texture';
+          if (this.sectorCountEl) {
+            this.sectorCountEl.textContent = statusMessages[reason] || 'Tracking lost — move slower / aim at texture';
+          }
         } else {
           // Full 6-DoF pose + world-space points are computed server-side (pose chained, depth scale-locked)
           if (data.pose) {
@@ -604,18 +641,10 @@ export class LiveGuidedScanner {
             this._ingestWorldPoints(data.points_xyz, data.colors_rgb);
             this.hasBackendDepth = true;
             if (this.sectorCountEl) {
-              this.sectorCountEl.textContent = 'Scanning ✓';
+              this.sectorCountEl.textContent = statusMessages[reason] || 'Scanning ✓';
             }
-          } else {
-            // Tracking successful but no new points this frame
-            if (this.sectorCountEl) {
-              this.sectorCountEl.textContent = 'Tracking (no depth)';
-            }
-          }
-          if (this.sectorCountEl && !data.points_xyz?.length) {
-            // already set above
-          } else if (!this.sectorCountEl) {
-            // element absent, ignore
+          } else if (this.sectorCountEl) {
+            this.sectorCountEl.textContent = 'Tracking (no depth)';
           }
           if (Array.isArray(data.detections)) {
             this._integrateDetections(data.detections);

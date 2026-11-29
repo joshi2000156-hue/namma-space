@@ -148,6 +148,65 @@ class TestSlamPipeline(unittest.TestCase):
         ok, errs = validate_surface_mesh(res["surface_meshes"][0])
         self.assertTrue(ok, msg=f"Live finalize mesh failed: {errs}")
 
+    def test_invalid_camera_calibration_rejected(self):
+        with self.assertRaises(ValueError):
+            slam_core.SlamSession(server, hfov_deg=5.0)
+        with self.assertRaises(ValueError):
+            slam_core.SlamSession(server, cam_height_m=10.0)
+        with self.assertRaises(ValueError):
+            slam_core.SlamSession(server, z_far=0.5)
+
+    def test_aspect_ratio_preserved_in_intrinsics(self):
+        sess = slam_core.SlamSession(server, gw=96, gh=72, gray_w=320, gray_h=240)
+        sess._configure_aspect(1280, 720)  # 16:9
+        self.assertEqual(sess.gray_h, 180)
+        self.assertEqual(sess.gh, 54)
+        self.assertAlmostEqual(sess.K[0, 0], sess.K[1, 1], places=5)
+
+    def test_low_texture_and_tracking_recovery_synthetic(self):
+        class MockS:
+            YOLO_MODEL = None
+            @staticmethod
+            def compute_raw_midas_inverse_depth(bgr, grid_w=96, grid_h=72):
+                return np.full((grid_h, grid_w), 0.5, dtype=np.float32)
+
+        rng = np.random.default_rng(7)
+        tex = np.zeros((360, 640, 3), dtype=np.uint8)
+        for y in range(0, 360, 24):
+            for x in range(0, 640, 24):
+                if ((x // 24) + (y // 24)) % 2 == 0:
+                    tex[y:y+24, x:x+24] = 200
+        tex = np.clip(tex.astype(np.int16) + rng.integers(-25, 25, tex.shape), 0, 255).astype(np.uint8)
+
+        sess = slam_core.SlamSession(MockS, gw=64, gh=48)
+        out1 = sess.process(tex, with_points=True)
+        self.assertIsNotNone(out1)
+        self.assertEqual(out1["telemetry"]["status_reason"], "initialized")
+
+        out2 = sess.process(tex, with_points=False)
+        self.assertIsNotNone(out2)
+        self.assertEqual(out2["telemetry"]["translation_m"], 0.0)
+        self.assertTrue(out2["telemetry"]["is_pure_rotation"])
+
+        blank = np.full((360, 640, 3), 128, dtype=np.uint8)
+        for _ in range(5):
+            res = sess.process(blank, with_points=False)
+            self.assertIsNone(res)
+        self.assertEqual(sess.last_telemetry["status_reason"], "reseeded_after_loss")
+
+    def test_surface_mesh_slanted_and_perpendicular_walls(self):
+        xs, zs = np.meshgrid(np.linspace(0.0, 0.4, 6), np.linspace(0.0, 0.4, 6))
+        floor = np.column_stack([xs.ravel(), np.zeros(36), zs.ravel()])
+        xw, yw = np.meshgrid(np.linspace(0.0, 0.4, 6), np.linspace(0.0, 0.4, 6))
+        wall = np.column_stack([xw.ravel(), yw.ravel(), np.zeros(36)])
+        pts = np.vstack([floor, wall])
+        mesh = slam_core.build_surface_mesh(pts, voxel_size=0.08)
+        ok, errs = validate_surface_mesh(mesh)
+        self.assertTrue(ok, msg=f"L-corner mesh failed: {errs}")
+        self.assertGreater(mesh["triangle_count"], 10)
+        self.assertGreater(mesh["quality"]["surface_area_m2"], 0.1)
+        self.assertEqual(mesh["quality"]["connected_components"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

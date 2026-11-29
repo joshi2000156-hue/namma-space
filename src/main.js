@@ -509,9 +509,13 @@ videoFileInput.addEventListener('change', async (e) => {
     // so we cap the analysed clip length instead of thinning frames out.
     const numSamples = Math.min(80, Math.max(18, Math.floor(duration * 3)));
 
+    const vw = vid.videoWidth || 512;
+    const vh = vid.videoHeight || 384;
+    const snapW = 512;
+    const snapH = Math.max(200, Math.round((snapW * vh) / vw) & ~1);
     const snapCanvas = document.createElement('canvas');
-    snapCanvas.width = 512;
-    snapCanvas.height = 384;
+    snapCanvas.width = snapW;
+    snapCanvas.height = snapH;
     const snapCtx = snapCanvas.getContext('2d');
 
     const frames = [];
@@ -521,7 +525,7 @@ videoFileInput.addEventListener('change', async (e) => {
         vid.currentTime = ((i + 0.5) / numSamples) * duration;
       });
 
-      snapCtx.drawImage(vid, 0, 0, 512, 384);
+      snapCtx.drawImage(vid, 0, 0, snapW, snapH);
       const b64 = snapCanvas.toDataURL('image/jpeg', 0.80);
 
       frames.push({

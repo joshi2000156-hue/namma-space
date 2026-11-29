@@ -62,34 +62,74 @@ def _fit_affine(d: np.ndarray, w: np.ndarray):
 
 
 class SlamSession:
-    def __init__(self, S, z_far: float = 3.4, gw: int = 96, gh: int = 72, gray_w: int = 320, gray_h: int = 240):
-        self.S = S  # server module (owns the MiDaS / YOLO models)
-        self.gw, self.gh = gw, gh
-        self.gray_w, self.gray_h = gray_w, gray_h
-        self.z_far = float(np.clip(z_far, 2.2, 4.6))
-        self.z_near = max(0.7, self.z_far * 0.24)
+    def __init__(
+        self,
+        S,
+        z_far: float = 3.4,
+        gw: int = 96,
+        gh: int = 72,
+        gray_w: int = 320,
+        gray_h: int = 240,
+        hfov_deg: float = HFOV_DEG,
+        cam_height_m: float = CAM_HEIGHT_M,
+        init_pitch_deg: float = INIT_PITCH_DEG,
+    ):
+        if not (20.0 <= float(hfov_deg) <= 120.0):
+            raise ValueError(f"Invalid hfov_deg={hfov_deg}; expected [20, 120]")
+        if not (0.2 <= float(cam_height_m) <= 3.5):
+            raise ValueError(f"Invalid cam_height_m={cam_height_m}; expected [0.2, 3.5]")
+        if not (1.5 <= float(z_far) <= 12.0):
+            raise ValueError(f"Invalid z_far={z_far}; expected [1.5, 12.0]")
 
-        self.f = (gray_w / 2.0) / math.tan(math.radians(HFOV_DEG) / 2.0)
-        self.K = np.array([[self.f, 0, (gray_w - 1) / 2.0], [0, self.f, (gray_h - 1) / 2.0], [0, 0, 1.0]])
+        self.S = S  # server module (owns the MiDaS / YOLO models)
+        self.gw = int(gw)
+        self.gh = int(gh)
+        self.gray_w = int(gray_w)
+        self.gray_h = int(gray_h)
+        self.hfov_deg = float(hfov_deg)
+        self.cam_height_m = float(cam_height_m)
+        self.init_pitch_deg = float(init_pitch_deg)
+        self.z_far = float(np.clip(z_far, 2.2, 6.0))
+        self.z_near = max(0.55, self.z_far * 0.22)
+        self._aspect_locked = False
+        self._build_intrinsics()
+        self.reset()
+
+    def _build_intrinsics(self):
+        self.f = (self.gray_w / 2.0) / math.tan(math.radians(self.hfov_deg) / 2.0)
+        self.K = np.array(
+            [[self.f, 0.0, (self.gray_w - 1) / 2.0], [0.0, self.f, (self.gray_h - 1) / 2.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
         self.Kinv = np.linalg.inv(self.K)
 
-        fg = (gw / 2.0) / math.tan(math.radians(HFOV_DEG) / 2.0)
-        u = (np.arange(gw) + 0.5 - gw / 2.0) / fg
-        v = (np.arange(gh) + 0.5 - gh / 2.0) / fg
+        fg = (self.gw / 2.0) / math.tan(math.radians(self.hfov_deg) / 2.0)
+        u = (np.arange(self.gw) + 0.5 - self.gw / 2.0) / fg
+        v = (np.arange(self.gh) + 0.5 - self.gh / 2.0) / fg
         uu, vv = np.meshgrid(u, v)
         self.rays = np.stack([uu, vv, np.ones_like(uu)], axis=-1).astype(np.float64)  # (gh, gw, 3)
-        self.reset()
+
+    def _configure_aspect(self, src_w: int, src_h: int):
+        if self._aspect_locked or src_w <= 0 or src_h <= 0:
+            return
+        aspect = src_w / float(src_h)
+        self.gray_h = max(120, int(round(self.gray_w / aspect)) & ~1)
+        self.gh = max(36, int(round(self.gw / aspect)) & ~1)
+        self._build_intrinsics()
+        self._aspect_locked = True
 
     def reset(self):
         self.prev_gray = None
         self.prev_Z = None
         self.ab = None
-        self.R_w = _rot_x_down(INIT_PITCH_DEG)
+        self.R_w = _rot_x_down(self.init_pitch_deg)
         self.p_w = np.zeros(3)
         self.n = 0
         self.skipped = 0
+        self.consecutive_skips = 0
         self.dist = 0.0
         self.trajectory = []
+        self.last_telemetry = {}
 
     # ------------------------------------------------------------------ geometry helpers
     def _Z_from_disp(self, disp, ab):
@@ -101,40 +141,157 @@ class SlamSession:
         vi = np.clip((pts[:, 1] / self.gray_h * self.gh).astype(np.int32), 0, self.gh - 1)
         return grid[vi, ui]
 
+    def _detect_grid_features(self, gray: np.ndarray) -> np.ndarray:
+        """Detect well-distributed corner features across a 3x2 grid."""
+        h, w = gray.shape[:2]
+        pts_list = []
+        rows, cols = 2, 3
+        cell_h, cell_w = h // rows, w // cols
+        per_cell = 90
+        for r in range(rows):
+            for c in range(cols):
+                y0, y1 = r * cell_h, (r + 1) * cell_h if r < rows - 1 else h
+                x0, x1 = c * cell_w, (c + 1) * cell_w if c < cols - 1 else w
+                roi = gray[y0:y1, x0:x1]
+                corners = cv2.goodFeaturesToTrack(roi, maxCorners=per_cell, qualityLevel=0.008, minDistance=7)
+                if corners is not None and len(corners) > 0:
+                    corners[:, 0, 0] += x0
+                    corners[:, 0, 1] += y0
+                    pts_list.append(corners)
+        if not pts_list:
+            return None
+        return np.vstack(pts_list)
+
     def _register(self, gray, disp):
         pg = self.prev_gray
-        p0 = cv2.goodFeaturesToTrack(pg, maxCorners=500, qualityLevel=0.008, minDistance=7)
-        if p0 is None or len(p0) < 30:
+        p0 = self._detect_grid_features(pg)
+        detected_count = int(len(p0)) if p0 is not None else 0
+        if p0 is None or detected_count < 30:
+            self.last_telemetry = {
+                "detected_features": detected_count,
+                "tracked_features": 0,
+                "fb_failures": 0,
+                "e_inliers": 0,
+                "h_inliers": 0,
+                "median_flow_px": 0.0,
+                "parallax_px": 0.0,
+                "translation_m": 0.0,
+                "rot_deg": 0.0,
+                "is_pure_rotation": False,
+                "tracking_confidence": 0.0,
+                "status_reason": "insufficient_texture",
+            }
             return None
+
         lk = dict(winSize=(21, 21), maxLevel=4)
         p1, st, _ = cv2.calcOpticalFlowPyrLK(pg, gray, p0, None, **lk)
         pb, stb, _ = cv2.calcOpticalFlowPyrLK(gray, pg, p1, None, **lk)
         if p1 is None or pb is None:
+            self.last_telemetry = {
+                "detected_features": detected_count,
+                "tracked_features": 0,
+                "fb_failures": detected_count,
+                "e_inliers": 0,
+                "h_inliers": 0,
+                "median_flow_px": 0.0,
+                "parallax_px": 0.0,
+                "translation_m": 0.0,
+                "rot_deg": 0.0,
+                "is_pure_rotation": False,
+                "tracking_confidence": 0.0,
+                "status_reason": "optical_flow_failed",
+            }
             return None
+
         fb = np.linalg.norm(p0 - pb, axis=2).ravel()
-        ok = (st.ravel() == 1) & (stb.ravel() == 1) & (fb < 1.5)
+        ok = (st.ravel() == 1) & (stb.ravel() == 1) & (fb < 1.2)
+        fb_failures = int(detected_count - int(ok.sum()))
         p0 = p0[ok].reshape(-1, 2).astype(np.float64)
         p1 = p1[ok].reshape(-1, 2).astype(np.float64)
-        if len(p0) < 30:
+        tracked_count = int(len(p0))
+        median_flow = float(np.median(np.linalg.norm(p1 - p0, axis=1))) if tracked_count > 0 else 0.0
+
+        if tracked_count < 25:
+            self.last_telemetry = {
+                "detected_features": detected_count,
+                "tracked_features": tracked_count,
+                "fb_failures": fb_failures,
+                "e_inliers": 0,
+                "h_inliers": 0,
+                "median_flow_px": round(median_flow, 2),
+                "parallax_px": 0.0,
+                "translation_m": 0.0,
+                "rot_deg": 0.0,
+                "is_pure_rotation": False,
+                "tracking_confidence": 0.0,
+                "status_reason": "too_few_tracked_features",
+            }
             return None
 
         R, tdir = None, None
-        inl = np.ones(len(p0), dtype=bool)
+        e_inliers, h_inliers = 0, 0
+        inl = np.ones(tracked_count, dtype=bool)
+        is_pure_rotation = False
+
         E, mask = cv2.findEssentialMat(p0, p1, self.K, method=cv2.RANSAC, prob=0.999, threshold=1.0)
         if E is not None and mask is not None and E.shape[0] >= 3:
             n_in, Re, te, pm = cv2.recoverPose(E[:3], p0, p1, self.K, mask=mask.copy())
-            if n_in >= 25:
+            e_inliers = int(n_in)
+            if n_in >= 22:
                 R, tdir, inl = Re, te.ravel(), pm.ravel() > 0
-        if R is None:  # pure rotation / degenerate -> homography rotation
+
+        if R is None:
             H, hm = cv2.findHomography(p0, p1, cv2.RANSAC, 2.0)
             if H is None:
+                self.last_telemetry = {
+                    "detected_features": detected_count,
+                    "tracked_features": tracked_count,
+                    "fb_failures": fb_failures,
+                    "e_inliers": e_inliers,
+                    "h_inliers": 0,
+                    "median_flow_px": round(median_flow, 2),
+                    "parallax_px": 0.0,
+                    "translation_m": 0.0,
+                    "rot_deg": 0.0,
+                    "is_pure_rotation": False,
+                    "tracking_confidence": 0.0,
+                    "status_reason": "pose_estimation_failed",
+                }
                 return None
-            U, _, Vt = np.linalg.svd(self.Kinv @ H @ self.K)
-            R = U @ Vt
-            if np.linalg.det(R) < 0:
-                R = -R
+            h_inliers = int(hm.sum()) if hm is not None else tracked_count
+            num_sols, Rs, _, _ = cv2.decomposeHomographyMat(H, self.K)
+            if num_sols > 0 and Rs:
+                # Pick valid rotation with smallest angle
+                best_R, best_ang = None, 999.0
+                for cand_R in Rs:
+                    if np.linalg.det(cand_R) > 0.5:
+                        ang = math.degrees(float(np.linalg.norm(cv2.Rodrigues(cand_R)[0])))
+                        if ang < best_ang:
+                            best_ang = ang
+                            best_R = cand_R
+                R = best_R
+            if R is None:
+                return None
             inl = hm.ravel() > 0 if hm is not None else inl
-        if R[2, 2] < 0.5 or int(inl.sum()) < 15:
+            is_pure_rotation = True
+
+        rot_deg = math.degrees(float(np.linalg.norm(cv2.Rodrigues(R)[0])))
+        inlier_count = int(inl.sum())
+        if R[2, 2] < 0.5 or inlier_count < 15 or rot_deg > 35.0:
+            self.last_telemetry = {
+                "detected_features": detected_count,
+                "tracked_features": tracked_count,
+                "fb_failures": fb_failures,
+                "e_inliers": e_inliers,
+                "h_inliers": h_inliers,
+                "median_flow_px": round(median_flow, 2),
+                "parallax_px": 0.0,
+                "translation_m": 0.0,
+                "rot_deg": round(rot_deg, 2),
+                "is_pure_rotation": is_pure_rotation,
+                "tracking_confidence": 0.0,
+                "status_reason": "excessive_motion_jump" if rot_deg > 35.0 else "low_inlier_support",
+            }
             return None
 
         pi0, pi1 = p0[inl], p1[inl]
@@ -142,11 +299,11 @@ class SlamSession:
         n0 = (self.Kinv @ np.vstack([pi0.T, ones])).T
         n1 = (self.Kinv @ np.vstack([pi1.T, ones])).T
         m = (R @ n0.T).T
-        parallax = float(np.median(np.linalg.norm((n1[:, :2] - m[:, :2] / m[:, 2:3]) * self.f, axis=1)))
+        parallax = float(np.median(np.linalg.norm((n1[:, :2] - m[:, :2] / np.maximum(1e-4, m[:, 2:3])) * self.f, axis=1)))
         Z0 = self._sample(self.prev_Z, pi0)
 
         s = 0.0
-        if tdir is not None and parallax > 1.0:
+        if tdir is not None and parallax > 1.2 and not is_pure_rotation:
             a = np.cross(n1, m)
             b = np.cross(n1, np.tile(tdir, (len(n1), 1)))
             den = np.sum(b * b, axis=1)
@@ -154,10 +311,12 @@ class SlamSession:
             sv = -Z0[g] * np.sum(a[g] * b[g], axis=1) / den[g]
             sv = sv[np.isfinite(sv) & (sv > 0)]
             if len(sv) >= 8:
-                s = float(np.clip(np.median(sv), 0.0, 0.6))
-        t = (tdir * s) if tdir is not None else np.zeros(3)
+                s = float(np.clip(np.median(sv), 0.0, 0.45))
+        else:
+            is_pure_rotation = True
+        t = (tdir * s) if (tdir is not None and s > 0.0) else np.zeros(3)
 
-        # Transport previous metric depth into the new camera -> metric inverse depth targets
+        # Transport previous depth into the new camera -> affine-locked inverse depth
         X1 = (R @ (Z0[:, None] * n0).T).T + t
         z1 = X1[:, 2]
         good = z1 > 0.3
@@ -165,13 +324,57 @@ class SlamSession:
         ab = _fit_affine(d1[good].astype(np.float64), 1.0 / z1[good]) if good.sum() >= 15 else None
         if ab is None:
             ab = self.ab
+        elif self.ab is not None and self.ab[0] > 1e-5:
+            # Clamp single-frame scale jump to prevent MiDaS depth "breathing" / scale explosion
+            ratio = ab[0] / self.ab[0]
+            if ratio < 0.5 or ratio > 2.0:
+                ab = self.ab
+
+        inlier_ratio = inlier_count / max(1, tracked_count)
+        rot_penalty = max(0.0, 1.0 - (rot_deg / 35.0) * 0.4)
+        conf = round(float(np.clip((0.5 * min(1.0, inlier_count / 80.0) + 0.5 * inlier_ratio) * rot_penalty, 0.0, 1.0)), 3)
+        if conf < 0.25:
+            self.last_telemetry = {
+                "detected_features": detected_count,
+                "tracked_features": tracked_count,
+                "fb_failures": fb_failures,
+                "e_inliers": e_inliers,
+                "h_inliers": h_inliers,
+                "median_flow_px": round(median_flow, 2),
+                "parallax_px": round(parallax, 2),
+                "translation_m": 0.0,
+                "rot_deg": round(rot_deg, 2),
+                "is_pure_rotation": is_pure_rotation,
+                "tracking_confidence": conf,
+                "status_reason": "low_tracking_confidence",
+            }
+            return None
+
+        status_reason = "pure_rotation" if is_pure_rotation else ("tracking_weak" if conf < 0.55 else "tracking_stable")
+        self.last_telemetry = {
+            "detected_features": detected_count,
+            "tracked_features": tracked_count,
+            "fb_failures": fb_failures,
+            "e_inliers": e_inliers,
+            "h_inliers": h_inliers,
+            "median_flow_px": round(median_flow, 2),
+            "parallax_px": round(parallax, 2),
+            "translation_m": round(s, 3),
+            "rot_deg": round(rot_deg, 2),
+            "is_pure_rotation": is_pure_rotation,
+            "tracking_confidence": conf,
+            "status_reason": status_reason,
+        }
         return R, t, ab, parallax
 
     # ------------------------------------------------------------------ main entry
     def process(self, bgr, with_points: bool = True):
-        """Returns a dict (pose, points, colors, Z) or None if tracking failed this frame."""
+        """Returns a dict (pose, points, colors, Z, telemetry) or None if tracking failed this frame."""
         S = self.S
-        bgr_std = cv2.resize(bgr, (512, 384), interpolation=cv2.INTER_AREA)
+        src_h, src_w = bgr.shape[:2]
+        self._configure_aspect(src_w, src_h)
+        std_h = max(200, int(round(512 * src_h / max(1, src_w))) & ~1)
+        bgr_std = cv2.resize(bgr, (512, std_h), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(cv2.resize(bgr_std, (self.gray_w, self.gray_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         disp = S.compute_raw_midas_inverse_depth(bgr_std, grid_w=self.gw, grid_h=self.gh).astype(np.float64)
 
@@ -179,11 +382,33 @@ class SlamSession:
             inv_near, inv_far = 1.0 / self.z_near, 1.0 / self.z_far
             self.ab = (inv_near - inv_far, inv_far)
             Z = self._Z_from_disp(disp, self.ab)
+            self.last_telemetry = {
+                "detected_features": 0,
+                "tracked_features": 0,
+                "fb_failures": 0,
+                "e_inliers": 0,
+                "h_inliers": 0,
+                "median_flow_px": 0.0,
+                "parallax_px": 0.0,
+                "translation_m": 0.0,
+                "rot_deg": 0.0,
+                "is_pure_rotation": False,
+                "tracking_confidence": 1.0,
+                "status_reason": "initialized",
+            }
         else:
             reg = self._register(gray, disp)
             if reg is None or reg[2] is None:
                 self.skipped += 1
+                self.consecutive_skips += 1
+                # Recovery: re-seed reference frame after 5 consecutive tracking losses
+                if self.consecutive_skips >= 5:
+                    self.prev_gray = gray
+                    self.prev_Z = self._Z_from_disp(disp, self.ab)
+                    self.consecutive_skips = 0
+                    self.last_telemetry["status_reason"] = "reseeded_after_loss"
                 return None
+            self.consecutive_skips = 0
             R, t, ab, _ = reg
             self.ab = ab
             Z = self._Z_from_disp(disp, ab)
@@ -208,13 +433,14 @@ class SlamSession:
             "pitch": pitch,
             "Z": Z,
             "bgr_std": bgr_std,
+            "telemetry": dict(self.last_telemetry),
         }
         if with_points:
             out["points"], out["colors"] = self._points(Z, bgr_std)
         return out
 
     def _to_viewer(self, pw):
-        return np.stack([pw[:, 0], CAM_HEIGHT_M - pw[:, 1], -pw[:, 2]], axis=1)
+        return np.stack([pw[:, 0], self.cam_height_m - pw[:, 1], -pw[:, 2]], axis=1)
 
     def _points(self, Z, bgr_std):
         # Remove depth discontinuities and grazing surfaces: these are what produce streaks/needles
@@ -523,11 +749,13 @@ def build_surface_mesh(
     V_out = V[used_verts]
     C_out = VC[used_verts]
 
-    # Compute area-weighted vertex normals
+    # Compute area-weighted vertex normals and surface area
     v0 = V_out[tri_remapped[:, 0]]
     v1 = V_out[tri_remapped[:, 1]]
     v2 = V_out[tri_remapped[:, 2]]
     face_normals = np.cross(v1 - v0, v2 - v0)
+    tri_areas = 0.5 * np.linalg.norm(face_normals, axis=1)
+    surface_area_m2 = float(np.sum(tri_areas))
     vert_normals = np.zeros_like(V_out)
     for corner in range(3):
         np.add.at(vert_normals, tri_remapped[:, corner], face_normals)
@@ -537,9 +765,32 @@ def build_surface_mesh(
     vert_normals[~bad_n] /= n_norms[~bad_n]
     vert_normals[bad_n] = np.array([0.0, 1.0, 0.0])
 
-    coverage_ratio = float(len(used_verts) / max(1, nv))
-    confidence = round(min(1.0, 0.35 + 0.65 * coverage_ratio), 3)
-    is_partial = coverage_ratio < 0.75 or len(tris) < 50
+    # Count connected mesh components via BFS over vertex adjacency
+    adj = [[] for _ in range(len(V_out))]
+    for a, b, c in tri_remapped:
+        adj[a].extend((b, c))
+        adj[b].extend((a, c))
+        adj[c].extend((a, b))
+    visited = np.zeros(len(V_out), dtype=bool)
+    connected_components = 0
+    for start_v in range(len(V_out)):
+        if visited[start_v]:
+            continue
+        connected_components += 1
+        stack = [start_v]
+        visited[start_v] = True
+        while stack:
+            cur = stack.pop()
+            for nb in adj[cur]:
+                if not visited[nb]:
+                    visited[nb] = True
+                    stack.append(nb)
+
+    triangulated_vertex_ratio = float(len(used_verts) / max(1, nv))
+    mesh_density = float(len(tri_remapped) / max(0.01, surface_area_m2))
+    # Honest geometric confidence (never claims 99% on partial monocular scans)
+    confidence = round(min(0.85, 0.25 + 0.45 * triangulated_vertex_ratio + 0.15 * min(1.0, surface_area_m2 / 10.0)), 3)
+    is_partial = triangulated_vertex_ratio < 0.75 or len(tris) < 50
 
     return {
         "vertices": np.round(V_out, 3).ravel().tolist(),
@@ -554,7 +805,11 @@ def build_surface_mesh(
             "confidence": confidence,
             "is_partial": bool(is_partial),
             "voxel_size_m": round(vs, 3),
-            "coverage_ratio": round(coverage_ratio, 3),
+            "triangulated_vertex_ratio": round(triangulated_vertex_ratio, 3),
+            "surface_area_m2": round(surface_area_m2, 2),
+            "connected_components": int(connected_components),
+            "mesh_density_tri_per_m2": round(mesh_density, 1),
+            "scale_note": "relative_assumed",
         },
     }
 
@@ -595,14 +850,29 @@ def process_live_frame(S, payload: dict) -> dict:
         raise ValueError("Invalid frame image")
     gw, gh = int(payload.get("grid_w", 64)), int(payload.get("grid_h", 48))
     wall = float(payload.get("wall_dist_m", payload.get("range_m", 3.4)))
+    hfov = float(payload.get("hfov_deg", HFOV_DEG))
+    cam_h = float(payload.get("cam_height_m", CAM_HEIGHT_M))
+    pitch_deg = float(payload.get("init_pitch_deg", INIT_PITCH_DEG))
+    frame_seq = payload.get("frame_seq")
 
     sess = LIVE["session"]
-    if sess is None or bool(payload.get("reset", False)) or (sess.gw, sess.gh) != (gw, gh):
-        sess = LIVE["session"] = SlamSession(S, z_far=wall, gw=gw, gh=gh)
+    if sess is None or bool(payload.get("reset", False)):
+        sess = LIVE["session"] = SlamSession(
+            S, z_far=wall, gw=gw, gh=gh, hfov_deg=hfov, cam_height_m=cam_h, init_pitch_deg=pitch_deg
+        )
 
     out = sess.process(bgr, with_points=True)
+    latency_ms = int((time.time() - t0) * 1000)
     if out is None:
-        return {"status": "ok", "tracking": False, "skipped": sess.skipped, "latency_ms": int((time.time() - t0) * 1000)}
+        return {
+            "status": "ok",
+            "tracking": False,
+            "frame_seq": frame_seq,
+            "skipped": sess.skipped,
+            "consecutive_skips": sess.consecutive_skips,
+            "latency_ms": latency_ms,
+            "telemetry": dict(sess.last_telemetry),
+        }
 
     dets = []
     if sess.n % 6 == 1 and bool(payload.get("run_yolo", True)):
@@ -611,9 +881,11 @@ def process_live_frame(S, payload: dict) -> dict:
     return {
         "status": "ok",
         "tracking": True,
-        "grid_w": gw,
-        "grid_h": gh,
-        "latency_ms": int((time.time() - t0) * 1000),
+        "frame_seq": frame_seq,
+        "grid_w": sess.gw,
+        "grid_h": sess.gh,
+        "latency_ms": latency_ms,
+        "telemetry": out["telemetry"],
         "pose": {
             "position": [round(float(v), 3) for v in out["pos"]],
             "yaw": round(out["yaw"], 4),
@@ -639,10 +911,21 @@ def process_scan(S, payload: dict) -> dict:
         raw = [raw[int(i * step)] for i in range(80)]
     n_in = len(raw)
 
-    sess = SlamSession(S, z_far=float(payload.get("range_m", 3.4)), gw=128, gh=96)
+    sess = SlamSession(
+        S,
+        z_far=float(payload.get("range_m", 3.4)),
+        gw=128,
+        gh=96,
+        hfov_deg=float(payload.get("hfov_deg", HFOV_DEG)),
+        cam_height_m=float(payload.get("cam_height_m", CAM_HEIGHT_M)),
+        init_pitch_deg=float(payload.get("init_pitch_deg", INIT_PITCH_DEG)),
+    )
     pts_all, col_all = [], []
     raw_dets = []
     yolo_stride = max(1, n_in // 12)
+    last_kf_pos = None
+    last_kf_yaw = None
+    keyframe_fused_count = 0
 
     for idx, f in enumerate(raw):
         bgr = S.decode_base64_image(f.get("image_base64", ""))
@@ -657,8 +940,23 @@ def process_scan(S, payload: dict) -> dict:
         )
         if out is None:
             continue
-        pts_all.append(out["points"])
-        col_all.append(out["colors"])
+
+        # Keyframe selection: fuse only if first frame, moved >= 0.03m, or rotated >= 2.5 deg
+        conf = out["telemetry"].get("tracking_confidence", 1.0)
+        pos_now = out["pos"]
+        yaw_now = out["yaw"]
+        is_kf = (
+            last_kf_pos is None
+            or float(np.linalg.norm(pos_now - last_kf_pos)) >= 0.03
+            or abs(yaw_now - last_kf_yaw) >= math.radians(2.5)
+        )
+        if is_kf and conf >= 0.30 and len(out["points"]) > 0:
+            pts_all.append(out["points"])
+            col_all.append(out["colors"])
+            last_kf_pos = pos_now.copy()
+            last_kf_yaw = yaw_now
+            keyframe_fused_count += 1
+
         if idx % yolo_stride == 0:
             raw_dets.extend(sess.detect(out))
 
