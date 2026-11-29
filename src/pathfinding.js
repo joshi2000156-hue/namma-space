@@ -3,10 +3,73 @@
  * Computes non-colliding walkable indoor routes around walls and furniture.
  *
  * Grid state values:
- *   0 = FREE (walkable floor)
+ *   0 = FREE (verified walkable floor)
  *   1 = OCCUPIED (physical obstacle: wall / furniture)
- *   2 = UNKNOWN (not observed; treated as non-traversable for safe navigation)
+ *   2 = UNKNOWN (not observed; non-traversable by default)
  */
+
+export const CELL_STATE = {
+  FREE: 0,
+  OCCUPIED: 1,
+  UNKNOWN: 2
+};
+
+class MinHeap {
+  constructor(scoreFn) {
+    this.data = [];
+    this.scoreFn = scoreFn;
+  }
+  get size() {
+    return this.data.length;
+  }
+  push(item) {
+    this.data.push(item);
+    this._bubbleUp(this.data.length - 1);
+  }
+  pop() {
+    const top = this.data[0];
+    const last = this.data.pop();
+    if (this.data.length > 0) {
+      this.data[0] = last;
+      this._sinkDown(0);
+    }
+    return top;
+  }
+  _bubbleUp(idx) {
+    const item = this.data[idx];
+    const score = this.scoreFn(item);
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      const parent = this.data[parentIdx];
+      if (score >= this.scoreFn(parent)) break;
+      this.data[idx] = parent;
+      idx = parentIdx;
+    }
+    this.data[idx] = item;
+  }
+  _sinkDown(idx) {
+    const len = this.data.length;
+    const item = this.data[idx];
+    const score = this.scoreFn(item);
+    while (true) {
+      const left = (idx << 1) + 1;
+      const right = left + 1;
+      let smallest = idx;
+      let smallestScore = score;
+      if (left < len && this.scoreFn(this.data[left]) < smallestScore) {
+        smallest = left;
+        smallestScore = this.scoreFn(this.data[left]);
+      }
+      if (right < len && this.scoreFn(this.data[right]) < smallestScore) {
+        smallest = right;
+      }
+      if (smallest === idx) break;
+      this.data[idx] = this.data[smallest];
+      this.data[smallest] = item;
+      idx = smallest;
+    }
+  }
+}
 
 export class IndoorPathfinder {
   /**
@@ -25,11 +88,101 @@ export class IndoorPathfinder {
     // 0 = FREE, 1 = OCCUPIED, 2 = UNKNOWN
     this.grid = new Uint8Array(this.cols * this.rows);
     this.obstacles = [];
+    this.manualEdits = [];
+    this.undoStack = [];
   }
 
   clearObstacles() {
-    this.grid.fill(0);
+    this.grid.fill(CELL_STATE.FREE);
     this.obstacles = [];
+    this.manualEdits = [];
+    this.undoStack = [];
+  }
+
+  markAllUnknown() {
+    this.grid.fill(CELL_STATE.UNKNOWN);
+  }
+
+  /**
+   * Populates FREE floor cells from observed 3D points near the floor plane.
+   * Unobserved cells remain UNKNOWN (2) rather than being marked FREE.
+   */
+  markObservedFloorFromPoints(positionsFlat, floorY = 0.0, toleranceM = 0.24) {
+    if (!positionsFlat || positionsFlat.length < 3) return 0;
+    const newlyFree = [];
+    for (let i = 0; i < positionsFlat.length; i += 3) {
+      const x = positionsFlat[i];
+      const y = positionsFlat[i + 1];
+      const z = positionsFlat[i + 2];
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      if (Math.abs(y - floorY) <= toleranceM) {
+        const g = this.worldToGrid(x, z);
+        if (!g.outOfBounds) {
+          const idx = g.row * this.cols + g.col;
+          if (this.grid[idx] === CELL_STATE.UNKNOWN) {
+            this.grid[idx] = CELL_STATE.FREE;
+            newlyFree.push(g);
+          }
+        }
+      }
+    }
+    // 1-cell morphological closing for minor sub-cell floor gaps without bridging large voids
+    for (const { col, row } of newlyFree) {
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let dc = -1; dc <= 1; dc++) {
+          const nc = col + dc;
+          const nr = row + dr;
+          if (nc >= 0 && nc < this.cols && nr >= 0 && nr < this.rows) {
+            const nIdx = nr * this.cols + nc;
+            if (this.grid[nIdx] === CELL_STATE.UNKNOWN) {
+              this.grid[nIdx] = CELL_STATE.FREE;
+            }
+          }
+        }
+      }
+    }
+    return newlyFree.length;
+  }
+
+  /**
+   * Manual map correction: mark a circular world region as FREE (0) or OCCUPIED (1).
+   * Stores undo snapshot separately from auto-detected geometry.
+   */
+  setCellStateWorld(x, z, state, radiusM = 0.35) {
+    const center = this.worldToGrid(x, z);
+    if (center.outOfBounds) return false;
+
+    const rCells = Math.max(0, Math.round(radiusM / this.cellSize));
+    const snapshot = [];
+    for (let dr = -rCells; dr <= rCells; dr++) {
+      for (let dc = -rCells; dc <= rCells; dc++) {
+        if (dc * dc + dr * dr > rCells * rCells + 0.5) continue;
+        const c = center.col + dc;
+        const r = center.row + dr;
+        if (c < 0 || c >= this.cols || r < 0 || r >= this.rows) continue;
+        const idx = r * this.cols + c;
+        if (this.grid[idx] !== state) {
+          snapshot.push({ idx, prev: this.grid[idx] });
+          this.grid[idx] = state;
+        }
+      }
+    }
+    if (snapshot.length > 0) {
+      this.undoStack.push(snapshot);
+      this.manualEdits.push({ x, z, state, radiusM });
+      return true;
+    }
+    return false;
+  }
+
+  undoLastEdit() {
+    const snapshot = this.undoStack.pop();
+    if (!snapshot) return false;
+    for (const { idx, prev } of snapshot) {
+      this.grid[idx] = prev;
+    }
+    this.manualEdits.pop();
+    return true;
   }
 
   /**
@@ -68,20 +221,21 @@ export class IndoorPathfinder {
 
     for (let r = start.row; r <= end.row; r++) {
       for (let c = start.col; c <= end.col; c++) {
-        this.grid[r * this.cols + c] = 1;
+        this.grid[r * this.cols + c] = CELL_STATE.OCCUPIED;
       }
     }
   }
 
-  isWalkable(col, row) {
+  isWalkable(col, row, allowUnknown = false) {
     if (col < 0 || col >= this.cols || row < 0 || row >= this.rows) return false;
-    return this.grid[row * this.cols + col] === 0;
+    const v = this.grid[row * this.cols + col];
+    return v === CELL_STATE.FREE || (allowUnknown && v === CELL_STATE.UNKNOWN);
   }
 
-  isWorldPointWalkable(x, z) {
+  isWorldPointWalkable(x, z, allowUnknown = false) {
     const { col, row, outOfBounds } = this.worldToGrid(x, z);
     if (outOfBounds) return false;
-    return this.isWalkable(col, row);
+    return this.isWalkable(col, row, allowUnknown);
   }
 
   /**
@@ -89,8 +243,8 @@ export class IndoorPathfinder {
    * snap to the nearest walkable cell using Breadth-First Search.
    * Returns null if no walkable cell is found within maxRadius cells.
    */
-  findNearestWalkableCell(col, row) {
-    if (this.isWalkable(col, row)) return { col, row };
+  findNearestWalkableCell(col, row, allowUnknown = false) {
+    if (this.isWalkable(col, row, allowUnknown)) return { col, row };
 
     const maxRadius = 25;
     for (let radius = 1; radius <= maxRadius; radius++) {
@@ -99,46 +253,52 @@ export class IndoorPathfinder {
           if (Math.abs(dr) !== radius && Math.abs(dc) !== radius) continue;
           const nc = col + dc;
           const nr = row + dr;
-          if (this.isWalkable(nc, nr)) {
+          if (this.isWalkable(nc, nr, allowUnknown)) {
             return { col: nc, row: nr };
           }
         }
       }
     }
-    // Return null explicitly — do NOT return the blocked cell (H-01 fix)
     return null;
   }
 
   /**
-   * Compute optimal 8-directional A* walking path on the floor plane.
-   * Returns [] if start or end is unreachable or out of bounds.
-   * @returns {Array<{x: number, y: number, z: number}>} Array of 3D floor waypoints
+   * Computes optimal 8-directional A* path and returns structured status + waypoints.
    */
-  findPath(startX, startZ, targetX, targetZ) {
+  findPathWithStatus(startX, startZ, targetX, targetZ, { allowUnknown = false } = {}) {
     const rawStart = this.worldToGrid(startX, startZ);
     const rawEnd = this.worldToGrid(targetX, targetZ);
 
-    // Reject out-of-bounds destinations (C-04 fix)
     if (rawStart.outOfBounds) {
-      console.warn('[Pathfinder] Start position is outside the navigation grid:', startX, startZ);
-      return [];
+      return { status: 'out_of_bounds', waypoints: [], reason: 'Start position is outside mapped bounds.' };
     }
     if (rawEnd.outOfBounds) {
-      console.warn('[Pathfinder] Target position is outside the navigation grid:', targetX, targetZ);
-      return [];
+      return { status: 'out_of_bounds', waypoints: [], reason: 'Destination is outside mapped bounds.' };
     }
 
-    const start = this.findNearestWalkableCell(rawStart.col, rawStart.row);
-    const end = this.findNearestWalkableCell(rawEnd.col, rawEnd.row);
+    const endRawState = this.grid[rawEnd.row * this.cols + rawEnd.col];
+    if (!allowUnknown && endRawState === CELL_STATE.UNKNOWN) {
+      // Check if an adjacent free cell exists within 2 cells (0.5m) before rejecting as unknown
+      const nearEnd = this.findNearestWalkableCell(rawEnd.col, rawEnd.row, false);
+      if (!nearEnd || Math.hypot(nearEnd.col - rawEnd.col, nearEnd.row - rawEnd.row) > 3) {
+        return { status: 'unknown_target', waypoints: [], reason: 'Destination lies in unmapped (UNKNOWN) space.' };
+      }
+    }
 
-    // Reject if no walkable cell exists near start or end (H-01 fix)
+    const start = this.findNearestWalkableCell(rawStart.col, rawStart.row, allowUnknown);
+    const end = this.findNearestWalkableCell(rawEnd.col, rawEnd.row, allowUnknown);
+
     if (start === null) {
-      console.warn('[Pathfinder] No walkable cell near start position:', startX, startZ);
-      return [];
+      return { status: 'blocked_start', waypoints: [], reason: 'Start position is blocked or in unknown space.' };
     }
     if (end === null) {
-      console.warn('[Pathfinder] No walkable cell near target position:', targetX, targetZ);
-      return [];
+      return {
+        status: endRawState === CELL_STATE.UNKNOWN ? 'unknown_target' : 'blocked_target',
+        waypoints: [],
+        reason: endRawState === CELL_STATE.UNKNOWN
+          ? 'Destination is in unmapped (UNKNOWN) space.'
+          : 'Destination is blocked by obstacles.'
+      };
     }
 
     const totalCells = this.cols * this.rows;
@@ -146,132 +306,148 @@ export class IndoorPathfinder {
     const fScore = new Float32Array(totalCells).fill(Infinity);
     const cameFrom = new Int32Array(totalCells).fill(-1);
     const closed = new Uint8Array(totalCells);
+    const inOpen = new Uint8Array(totalCells);
 
-    const startIdx = start.row * this.cols + start.col;
-    const endIdx = end.row * this.cols + end.col;
+    const idx = (c, r) => r * this.cols + c;
+    const startIdx = idx(start.col, start.row);
+    const endIdx = idx(end.col, end.row);
 
-    const heuristic = (c1, r1, c2, r2) => Math.hypot(c2 - c1, r2 - r1);
+    const heuristic = (c1, r1, c2, r2) => {
+      const dx = Math.abs(c1 - c2);
+      const dy = Math.abs(r1 - r2);
+      return (dx + dy) + (Math.SQRT2 - 2) * Math.min(dx, dy);
+    };
 
     gScore[startIdx] = 0;
     fScore[startIdx] = heuristic(start.col, start.row, end.col, end.row);
 
-    const openSet = [startIdx];
+    const openHeap = new MinHeap((cellIdx) => fScore[cellIdx]);
+    openHeap.push(startIdx);
+    inOpen[startIdx] = 1;
 
-    // 8-connected neighbors (cardinal + diagonal with corner-cutting prevention)
     const dirs = [
-      { dc: 1, dr: 0, cost: 1.0 },
-      { dc: -1, dr: 0, cost: 1.0 },
-      { dc: 0, dr: 1, cost: 1.0 },
-      { dc: 0, dr: -1, cost: 1.0 },
-      { dc: 1, dr: 1, cost: Math.SQRT2 },
-      { dc: -1, dr: 1, cost: Math.SQRT2 },
-      { dc: 1, dr: -1, cost: Math.SQRT2 },
-      { dc: -1, dr: -1, cost: Math.SQRT2 }
+      [1, 0, 1],
+      [-1, 0, 1],
+      [0, 1, 1],
+      [0, -1, 1],
+      [1, 1, Math.SQRT2],
+      [1, -1, Math.SQRT2],
+      [-1, 1, Math.SQRT2],
+      [-1, -1, Math.SQRT2]
     ];
 
-    while (openSet.length > 0) {
-      // Pop node with lowest fScore
-      let bestPos = 0;
-      for (let i = 1; i < openSet.length; i++) {
-        if (fScore[openSet[i]] < fScore[openSet[bestPos]]) {
-          bestPos = i;
-        }
+    let found = false;
+    while (openHeap.size > 0) {
+      const current = openHeap.pop();
+      inOpen[current] = 0;
+
+      if (current === endIdx) {
+        found = true;
+        break;
       }
-      const currentIdx = openSet[bestPos];
-      openSet.splice(bestPos, 1);
+      if (closed[current]) continue;
+      closed[current] = 1;
 
-      if (currentIdx === endIdx) {
-        return this.reconstructAndSmoothPath(cameFrom, currentIdx);
-      }
+      const curRow = Math.floor(current / this.cols);
+      const curCol = current % this.cols;
 
-      closed[currentIdx] = 1;
-      const cCol = currentIdx % this.cols;
-      const cRow = Math.floor(currentIdx / this.cols);
+      for (const [dc, dr, stepCost] of dirs) {
+        const nc = curCol + dc;
+        const nr = curRow + dr;
 
-      for (const { dc, dr, cost } of dirs) {
-        const nCol = cCol + dc;
-        const nRow = cRow + dr;
-
-        if (!this.isWalkable(nCol, nRow)) continue;
-
-        // Prevent diagonal squeezing through wall corners
+        if (!this.isWalkable(nc, nr, allowUnknown)) continue;
+        // Prevent diagonal corner cutting across obstacles or unknown cells
         if (dc !== 0 && dr !== 0) {
-          if (!this.isWalkable(cCol + dc, cRow) || !this.isWalkable(cCol, cRow + dr)) {
+          if (!this.isWalkable(curCol + dc, curRow, allowUnknown) || !this.isWalkable(curCol, curRow + dr, allowUnknown)) {
             continue;
           }
         }
 
-        const neighborIdx = nRow * this.cols + nCol;
-        if (closed[neighborIdx]) continue;
+        const nIdx = idx(nc, nr);
+        if (closed[nIdx]) continue;
 
-        const tentativeG = gScore[currentIdx] + cost;
-        if (tentativeG < gScore[neighborIdx]) {
-          cameFrom[neighborIdx] = currentIdx;
-          gScore[neighborIdx] = tentativeG;
-          fScore[neighborIdx] = tentativeG + heuristic(nCol, nRow, end.col, end.row);
-          if (!openSet.includes(neighborIdx)) {
-            openSet.push(neighborIdx);
+        const tentativeG = gScore[current] + stepCost;
+        if (tentativeG < gScore[nIdx]) {
+          cameFrom[nIdx] = current;
+          gScore[nIdx] = tentativeG;
+          fScore[nIdx] = tentativeG + heuristic(nc, nr, end.col, end.row);
+          if (!inOpen[nIdx]) {
+            openHeap.push(nIdx);
+            inOpen[nIdx] = 1;
+          } else {
+            openHeap.push(nIdx);
           }
         }
       }
     }
 
-    return [];
-  }
+    if (!found) {
+      return { status: 'unreachable', waypoints: [], reason: 'No obstacle-free route exists to destination.' };
+    }
 
-  /**
-   * Reconstruct grid path and apply Line-of-Sight string-pulling so paths look natural
-   */
-  reconstructAndSmoothPath(cameFrom, currentIdx) {
     const rawCells = [];
-    let curr = currentIdx;
+    let curr = endIdx;
     while (curr !== -1) {
-      const col = curr % this.cols;
-      const row = Math.floor(curr / this.cols);
-      rawCells.push({ col, row });
+      rawCells.push({
+        col: curr % this.cols,
+        row: Math.floor(curr / this.cols)
+      });
       curr = cameFrom[curr];
     }
     rawCells.reverse();
 
-    if (rawCells.length <= 2) {
-      return rawCells.map((c) => {
-        const w = this.gridToWorld(c.col, c.row);
-        return { x: w.x, y: 0.06, z: w.z };
-      });
-    }
-
-    // String-pulling (Line-of-Sight pruning)
-    const smoothed = [rawCells[0]];
-    let anchor = 0;
-
-    while (anchor < rawCells.length - 1) {
-      let furthestVisible = anchor + 1;
-      for (let probe = rawCells.length - 1; probe > anchor + 1; probe--) {
-        if (this.hasLineOfSight(rawCells[anchor], rawCells[probe])) {
-          furthestVisible = probe;
-          break;
-        }
-      }
-      smoothed.push(rawCells[furthestVisible]);
-      anchor = furthestVisible;
-    }
-
-    return smoothed.map((c) => {
+    const smoothed = this._smoothCellPath(rawCells, allowUnknown);
+    const waypoints = smoothed.map((c) => {
       const w = this.gridToWorld(c.col, c.row);
       return { x: w.x, y: 0.06, z: w.z };
     });
+    let distanceM = 0;
+    for (let i = 1; i < waypoints.length; i++) {
+      distanceM += Math.hypot(waypoints[i].x - waypoints[i - 1].x, waypoints[i].z - waypoints[i - 1].z);
+    }
+
+    return { status: 'ok', waypoints, distanceM, reason: 'Route found.' };
   }
 
   /**
-   * Bresenham supercover line-of-sight check between two grid cells
+   * Backward-compatible A* entry point returning array of 3D floor waypoints (or [] on failure).
    */
-  hasLineOfSight(cellA, cellB) {
-    const steps = Math.max(Math.abs(cellB.col - cellA.col), Math.abs(cellB.row - cellA.row)) * 2;
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      const c = Math.round(cellA.col + (cellB.col - cellA.col) * t);
-      const r = Math.round(cellA.row + (cellB.row - cellA.row) * t);
-      if (!this.isWalkable(c, r)) return false;
+  findPath(startX, startZ, targetX, targetZ, opts = {}) {
+    return this.findPathWithStatus(startX, startZ, targetX, targetZ, opts).waypoints;
+  }
+
+  _smoothCellPath(rawCells, allowUnknown = false) {
+    if (rawCells.length <= 2) return rawCells;
+
+    const result = [rawCells[0]];
+    let anchor = 0;
+
+    while (anchor < rawCells.length - 1) {
+      let furthest = anchor + 1;
+      for (let probe = rawCells.length - 1; probe > anchor + 1; probe--) {
+        if (this.hasLineOfSight(rawCells[anchor], rawCells[probe], allowUnknown)) {
+          furthest = probe;
+          break;
+        }
+      }
+      result.push(rawCells[furthest]);
+      anchor = furthest;
+    }
+
+    return result;
+  }
+
+  hasLineOfSight(cellA, cellB, allowUnknown = false) {
+    const dx = cellB.col - cellA.col;
+    const dy = cellB.row - cellA.row;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.ceil(dist * 3);
+
+    for (let i = 0; i <= steps; i++) {
+      const t = steps === 0 ? 0 : i / steps;
+      const c = Math.round(cellA.col + dx * t);
+      const r = Math.round(cellA.row + dy * t);
+      if (!this.isWalkable(c, r, allowUnknown)) return false;
     }
     return true;
   }

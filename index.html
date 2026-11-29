@@ -24,7 +24,10 @@
     <div class="brand">
       <div class="brand-badge">3D</div>
       <div>
-        <h1>Namma Space</h1>
+        <div class="brand-title-row">
+          <h1>Namma Space</h1>
+          <span id="env-status-pill" class="env-pill">Sandbox</span>
+        </div>
         <p class="subtitle">Hybrid AI Video-to-3D Digital Twin &amp; Indoor Navigation</p>
       </div>
     </div>
@@ -73,6 +76,19 @@
     </div>
   </header>
 
+  <!-- Floating Viewer Layer & Camera Controls -->
+  <div id="viewer-toolbar" class="viewer-toolbar" role="toolbar" aria-label="3D Viewer Layers and Camera">
+    <button type="button" id="btn-layer-mesh" class="tb-btn active" title="Toggle Reconstructed Surface Mesh">Mesh</button>
+    <button type="button" id="btn-layer-points" class="tb-btn active" title="Toggle Point Cloud">Points</button>
+    <button type="button" id="btn-layer-traj" class="tb-btn active" title="Toggle Camera Trajectory">Traj</button>
+    <button type="button" id="btn-layer-pois" class="tb-btn active" title="Toggle 3D POI Labels">POIs</button>
+    <button type="button" id="btn-layer-grid" class="tb-btn active" title="Toggle Reference Grid">Grid</button>
+    <span class="tb-sep"></span>
+    <button type="button" id="btn-cam-fit" class="tb-btn" title="Fit Camera to Model">Fit</button>
+    <button type="button" id="btn-cam-top" class="tb-btn" title="Top-Down View">Top</button>
+    <button type="button" id="btn-cam-reset" class="tb-btn" title="Reset Camera">Reset</button>
+  </div>
+
   <!-- Left Sidebar: POIs & Active Navigation Status -->
   <aside id="hud-sidebar" class="hud-sidebar">
     <div class="panel">
@@ -80,8 +96,30 @@
         <h2>Spatial Points of Interest</h2>
         <span id="poi-count-badge" class="badge">0 POIs</span>
       </div>
-      <p class="panel-subtext">Click any destination to compute an obstacle-free walking path or teleport directly.</p>
+      <div id="poi-category-filters" class="cat-filters" role="tablist" aria-label="POI Categories">
+        <button type="button" class="cat-chip active" data-cat="All">All</button>
+        <button type="button" class="cat-chip" data-cat="Room">Rooms</button>
+        <button type="button" class="cat-chip" data-cat="Furniture">Furniture</button>
+        <button type="button" class="cat-chip" data-cat="Facility">Facility</button>
+      </div>
+      <p class="panel-subtext">Select any destination to compute an obstacle-free route or edit its details.</p>
       <div id="poi-list" class="poi-list"></div>
+    </div>
+
+    <!-- Navigation Map Tools (Manual Correction & Unknown Space Policy) -->
+    <div id="map-edit-bar" class="panel map-edit-panel">
+      <div class="panel-header">
+        <h3>Navigation Map Tools</h3>
+        <button type="button" id="btn-map-undo" class="btn btn-ghost btn-xs" title="Undo last map edit">↶ Undo</button>
+      </div>
+      <div class="map-edit-actions">
+        <button type="button" id="btn-map-free" class="btn btn-secondary btn-xs" title="Click 3D floor to mark walkable (FREE)">✓ Mark Free</button>
+        <button type="button" id="btn-map-block" class="btn btn-secondary btn-xs" title="Click 3D floor to mark obstacle (OCCUPIED)">✕ Mark Blocked</button>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-allow-unknown" />
+        <span>Allow routing through unmapped (UNKNOWN) cells</span>
+      </label>
     </div>
 
     <!-- Active Navigation Card -->
@@ -131,27 +169,43 @@
   </aside>
 
   <!-- Mobile On-Screen Touch Walking Pad -->
-  <div class="touch-dpad mobile-only">
-    <button type="button" class="dpad-btn dpad-up" data-dir="forward">▲</button>
+  <div class="touch-dpad mobile-only" aria-label="Simulated Touch Movement Controls">
+    <button type="button" class="dpad-btn dpad-up" data-dir="forward" title="Move Forward">▲</button>
     <div class="dpad-mid">
-      <button type="button" class="dpad-btn dpad-left" data-dir="left">◀</button>
-      <button type="button" class="dpad-btn dpad-right" data-dir="right">▶</button>
+      <button type="button" class="dpad-btn dpad-left" data-dir="left" title="Turn Left">◀</button>
+      <button type="button" class="dpad-btn dpad-stop" data-dir="stop" title="Stop">■</button>
+      <button type="button" class="dpad-btn dpad-right" data-dir="right" title="Turn Right">▶</button>
     </div>
-    <button type="button" class="dpad-btn dpad-down" data-dir="backward">▼</button>
+    <button type="button" class="dpad-btn dpad-down" data-dir="backward" title="Move Backward">▼</button>
   </div>
 
+  <!-- Mobile Bottom Action Sheet Bar -->
+  <nav class="mobile-bottom-bar mobile-only" aria-label="Primary Mobile Actions">
+    <button type="button" id="mob-btn-scan" class="mob-tab">📡<span>Scan</span></button>
+    <button type="button" id="mob-btn-video" class="mob-tab">🎥<span>Video</span></button>
+    <button type="button" id="mob-btn-pois" class="mob-tab">📍<span>POIs</span></button>
+    <button type="button" id="mob-btn-map" class="mob-tab">🗺️<span>Map</span></button>
+    <button type="button" id="mob-btn-walk" class="mob-tab">🎮<span>Walk</span></button>
+  </nav>
+
   <!-- Bottom Right: 2D Top-Down Occupancy & Pathfinding Radar Minimap -->
-  <div class="minimap-panel">
+  <div id="minimap-panel" class="minimap-panel">
     <div class="minimap-header">
-      <span>2D NavMesh &amp; Obstacle Radar</span>
-      <span id="player-coords" class="coords-text">X: 0.0, Z: 0.0</span>
+      <span>2D NavMesh Radar</span>
+      <div class="minimap-hdr-right">
+        <span id="player-coords" class="coords-text">X: 0.0, Z: 0.0</span>
+        <button type="button" id="btn-toggle-minimap" class="btn-icon-min" title="Collapse/Expand Minimap">▾</button>
+      </div>
     </div>
-    <canvas id="minimap-canvas" width="200" height="200"></canvas>
-    <div class="minimap-legend">
-      <span><i class="dot dot-player"></i>You</span>
-      <span><i class="dot dot-poi"></i>POI</span>
-      <span><i class="dot dot-path"></i>A* Path</span>
-      <span><i class="dot dot-wall"></i>Obstacle</span>
+    <div id="minimap-body" class="minimap-body">
+      <canvas id="minimap-canvas" width="200" height="200"></canvas>
+      <div class="minimap-legend">
+        <span><i class="dot dot-player"></i>You</span>
+        <span><i class="dot dot-poi"></i>POI</span>
+        <span><i class="dot dot-path"></i>Route</span>
+        <span><i class="dot dot-wall"></i>Blocked</span>
+        <span><i class="dot dot-unknown"></i>Unknown</span>
+      </div>
     </div>
   </div>
 

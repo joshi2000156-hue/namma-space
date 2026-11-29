@@ -347,26 +347,52 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
     referenceGridGroup
   };
 
-  // 5. Register Scanned 3D Obstacles in A* Pathfinder
-  // H-06 fix: only furniture-class objects become navigation obstacles
-  const NAVIGATION_OBSTACLES = new Set([
-    'couch', 'chair', 'bed', 'dining table', 'refrigerator', 'potted plant'
-  ]);
+  // 5. Build 2D Occupancy Grid from Observed Floor & Furniture Obstacles
+  // Initialize grid as UNKNOWN (2) so unobserved space is NOT silently treated as walkable
+  if (typeof pathfinder.markAllUnknown === 'function') {
+    pathfinder.markAllUnknown();
+  }
+  let floorCellsMarked = 0;
+  if (typeof pathfinder.markObservedFloorFromPoints === 'function') {
+    if (sceneGraph.gaussian_splats?.positions?.length >= 3) {
+      floorCellsMarked += pathfinder.markObservedFloorFromPoints(sceneGraph.gaussian_splats.positions, 0.0, 0.26);
+    }
+    // Trajectory points projected onto floor plane also represent observed walkable space
+    if (Array.isArray(sceneGraph.slam_telemetry?.trajectory)) {
+      for (const pt of sceneGraph.slam_telemetry.trajectory) {
+        if (Array.isArray(pt) && pt.length >= 3) {
+          floorCellsMarked += pathfinder.markObservedFloorFromPoints([pt[0], 0.0, pt[2]], 0.0, 0.15);
+        }
+      }
+    }
+  }
+
+  // Only physical floor-standing furniture classes become navigation obstacles
+  const FURNITURE_HALF_SIZE = {
+    couch: 0.48,
+    bed: 0.65,
+    'dining table': 0.55,
+    refrigerator: 0.40,
+    chair: 0.28,
+    'potted plant': 0.22
+  };
 
   for (const obs of sceneGraph.obstacles || []) {
-    const isPhysicalObstacle = !obs.class_name || NAVIGATION_OBSTACLES.has(obs.class_name);
-    if (isPhysicalObstacle) {
+    const cls = obs.class_name || '';
+    const half = FURNITURE_HALF_SIZE[cls];
+    if (half || !obs.class_name) {
+      const r = half || 0.32;
       pathfinder.addObstacleBox(
-        obs.x - 0.32,
-        obs.z - 0.32,
-        obs.x + 0.32,
-        obs.z + 0.32,
+        obs.x - r,
+        obs.z - r,
+        obs.x + r,
+        obs.z + r,
         0.16,
-        obs.label || obs.class_name
+        obs.label || cls || 'Obstacle'
       );
     }
   }
 
   scene.add(rootGroup);
-  return { rootGroup, interactableMeshes, roomDimensions: dims };
+  return { rootGroup, interactableMeshes, roomDimensions: dims, floorCellsMarked };
 }

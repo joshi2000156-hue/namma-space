@@ -193,28 +193,105 @@ function rebuildPoiVisuals() {
   renderSidebarPoiList();
 }
 
+let labelsVisible = true;
+let allowUnknownPaths = false;
+let activeCategoryFilter = 'All';
+let mapEditMode = null; // null | 'free' | 'block'
+let editingPoiId = null;
+
+function updateEnvironmentPill(mode) {
+  const pill = document.getElementById('env-status-pill');
+  if (!pill) return;
+  pill.classList.remove('mode-reconstructed', 'mode-sample');
+  if (mode === 'sample') {
+    pill.textContent = 'Sample';
+    pill.classList.add('mode-sample');
+  } else if (mode === 'reconstructed') {
+    pill.textContent = 'Reconstructed';
+    pill.classList.add('mode-reconstructed');
+  } else {
+    pill.textContent = 'Sandbox';
+  }
+}
+
+function fitCameraToModel(preset = 'iso') {
+  if (!currentModelGroup) return;
+  const box = new THREE.Box3();
+  currentModelGroup.traverse((obj) => {
+    if (obj.isMesh || obj.isPoints) {
+      if (obj.name === 'SlamFloorGrid' || obj.parent?.name === 'SLAM_ReferenceGrid') return;
+      box.expandByObject(obj);
+    }
+  });
+  if (box.isEmpty()) return;
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const maxDim = Math.max(2.0, size.x, size.y, size.z);
+  const fovRad = THREE.MathUtils.degToRad(camera.fov);
+  const dist = (maxDim / (2 * Math.tan(fovRad / 2))) * 1.35;
+
+  isFirstPerson = false;
+  orbitControls.target.copy(center);
+  if (preset === 'top') {
+    camera.position.set(center.x, center.y + dist * 1.15, center.z + 0.01);
+  } else if (preset === 'front') {
+    camera.position.set(center.x, center.y + size.y * 0.35, center.z + dist);
+  } else if (preset === 'side') {
+    camera.position.set(center.x + dist, center.y + size.y * 0.35, center.z);
+  } else {
+    camera.position.set(center.x + dist * 0.45, center.y + Math.max(2.4, dist * 0.65), center.z + dist * 0.85);
+  }
+  orbitControls.update();
+}
+
 function updatePoiScreenLabels() {
+  if (!labelsVisible) {
+    poiDomMarkers.forEach((b) => { b.style.display = 'none'; });
+    return;
+  }
   const halfW = window.innerWidth / 2;
   const halfH = window.innerHeight / 2;
 
-  pois.forEach((poi) => {
+  // Priority sort: active destination first, then nearest to camera
+  const ordered = [...pois]
+    .filter((p) => activeCategoryFilter === 'All' || p.category === activeCategoryFilter || (activePoi && activePoi.id === p.id))
+    .map((poi) => {
+      const wp = new THREE.Vector3(poi.x, poi.y + 0.28, poi.z);
+      const camDist = wp.distanceTo(camera.position);
+      return { poi, wp, camDist, isActive: Boolean(activePoi && activePoi.id === poi.id) };
+    })
+    .sort((a, b) => (a.isActive !== b.isActive ? (a.isActive ? -1 : 1) : a.camDist - b.camDist));
+
+  const placedRects = [];
+  const labelW = 136;
+  const labelH = 30;
+
+  // Hide any POIs filtered out first
+  poiDomMarkers.forEach((b) => { b.style.display = 'none'; });
+
+  for (const { poi, wp, camDist, isActive } of ordered) {
     const badge = poiDomMarkers.get(poi.id);
-    if (!badge) return;
+    if (!badge) continue;
+    if (!isActive && camDist > 22) continue;
 
-    const worldPos = new THREE.Vector3(poi.x, poi.y + 0.28, poi.z);
-    worldPos.project(camera);
+    wp.project(camera);
+    if (wp.z > 1) continue;
 
-    if (worldPos.z > 1) {
-      badge.style.display = 'none';
-      return;
-    }
+    const x = wp.x * halfW + halfW;
+    const y = -(wp.y * halfH) + halfH;
+    if (x < 20 || x > window.innerWidth - 20 || y < 60 || y > window.innerHeight - 40) continue;
 
-    const x = worldPos.x * halfW + halfW;
-    const y = -(worldPos.y * halfH) + halfH;
+    // Screen-space collision avoidance
+    const overlaps = !isActive && placedRects.some(
+      (r) => Math.abs(x - r.x) < labelW && Math.abs(y - r.y) < labelH
+    );
+    if (overlaps) continue;
+
+    placedRects.push({ x, y });
     badge.style.display = 'flex';
     badge.style.left = `${x}px`;
     badge.style.top = `${y}px`;
-  });
+  }
 }
 
 // --- 6. 3D Glowing Path Visualization (A* Floor Ribbon + Animated Cones) ---
@@ -245,9 +322,12 @@ function navigateToPoi(poiId) {
   activePoi = target;
   isAutoWalking = false;
 
-  const waypoints = pathfinder.findPath(playerPos.x, playerPos.z, target.x, target.z);
-  if (waypoints.length < 2) {
-    showToast('⚠️ Could not compute an obstacle-free path to this POI.');
+  const routeRes = pathfinder.findPathWithStatus(playerPos.x, playerPos.z, target.x, target.z, {
+    allowUnknown: allowUnknownPaths
+  });
+  const waypoints = routeRes.waypoints;
+  if (routeRes.status !== 'ok' || waypoints.length < 2) {
+    showToast(`⚠️ ${routeRes.reason || 'Could not compute an obstacle-free path to this POI.'}`);
     return;
   }
 
@@ -397,9 +477,8 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
   playerPos.set(0, EYE_HEIGHT, 0.35);
   avatarGroup.position.set(playerPos.x, 0, playerPos.z);
   avatarGroup.visible = false;
-  camera.position.set(cx + 0.6, Math.max(3.2, (dims.height_m || 2.5) * 1.25), cz + 3.2);
-  orbitControls.target.set(cx, 0.9, cz);
-  orbitControls.update();
+  fitCameraToModel('iso');
+  updateEnvironmentPill(isSample ? 'sample' : 'reconstructed');
 
   // Auto-collapse sidebar on mobile so the reconstructed 3D room is 100% visible immediately
   if (window.innerWidth <= 768) {
@@ -660,10 +739,18 @@ videoFileInput.addEventListener('change', async (e) => {
 function renderSidebarPoiList() {
   const listEl = document.getElementById('poi-list');
   const countBadge = document.getElementById('poi-count-badge');
-  countBadge.textContent = `${pois.length} POIs`;
+  const filtered = activeCategoryFilter === 'All'
+    ? pois
+    : pois.filter((p) => p.category === activeCategoryFilter);
+  countBadge.textContent = `${filtered.length} POIs`;
   listEl.innerHTML = '';
 
-  pois.forEach((poi) => {
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<p class="panel-subtext">No POIs in "${activeCategoryFilter}". Use Tag POI to add one.</p>`;
+    return;
+  }
+
+  filtered.forEach((poi) => {
     const isActive = activePoi && activePoi.id === poi.id;
     const card = document.createElement('div');
     card.className = `poi-card ${isActive ? 'active' : ''}`;
@@ -672,16 +759,44 @@ function renderSidebarPoiList() {
         <h4>${poi.name}</h4>
         <p>${poi.category} • (${poi.x.toFixed(1)}, ${poi.z.toFixed(1)})</p>
       </div>
-      <div class="poi-actions">
+      <div class="poi-actions poi-item-actions">
         <button class="icon-btn btn-route" title="Compute Walking Path">🧭 Route</button>
         <button class="icon-btn btn-jump" title="Jump Straight Here">⚡ Jump</button>
+        <button class="icon-btn btn-edit" title="Edit POI">✏️</button>
+        <button class="icon-btn btn-del" title="Delete POI">🗑️</button>
       </div>
     `;
     card.querySelector('.btn-route').addEventListener('click', () => navigateToPoi(poi.id));
     card.querySelector('.btn-jump').addEventListener('click', () => teleportToPoi(poi.id));
+    card.querySelector('.btn-edit').addEventListener('click', () => {
+      editingPoiId = poi.id;
+      pendingTagCoords = { x: poi.x, y: poi.y, z: poi.z };
+      document.getElementById('poi-dialog-title').textContent = '✏️ Edit Spatial POI';
+      document.getElementById('poi-coords-preview').textContent = `3D Coordinates: (${poi.x}, ${poi.y}, ${poi.z})`;
+      document.getElementById('poi-name-input').value = poi.name;
+      document.getElementById('poi-category-input').value = poi.category || 'Room';
+      document.getElementById('poi-desc-input').value = poi.description || '';
+      poiDialog.showModal();
+    });
+    card.querySelector('.btn-del').addEventListener('click', () => {
+      if (activePoi && activePoi.id === poi.id) clearNavigationPath();
+      pois = pois.filter((p) => p.id !== poi.id);
+      savePois();
+      rebuildPoiVisuals();
+      showToast(`🗑️ Removed "${poi.name}"`);
+    });
     listEl.appendChild(card);
   });
 }
+
+document.querySelectorAll('#poi-category-filters .cat-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    activeCategoryFilter = chip.dataset.cat || 'All';
+    document.querySelectorAll('#poi-category-filters .cat-chip').forEach((c) => c.classList.remove('active'));
+    chip.classList.add('active');
+    renderSidebarPoiList();
+  });
+});
 
 // Mobile Sidebar Drawer Toggle
 const sidebarEl = document.getElementById('hud-sidebar');
@@ -746,7 +861,7 @@ const mouseNDC = new THREE.Vector2();
 const poiDialog = document.getElementById('poi-dialog');
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
-  if (!isTagMode || e.button !== 0) return;
+  if ((!isTagMode && !mapEditMode) || e.button !== 0) return;
 
   const rect = renderer.domElement.getBoundingClientRect();
   mouseNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -757,11 +872,21 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
 
   if (hits.length > 0) {
     const pt = hits[0].point;
+    if (mapEditMode) {
+      const targetState = mapEditMode === 'free' ? 0 : 1;
+      const ok = pathfinder.setCellStateWorld(pt.x, pt.z, targetState, 0.35);
+      showToast(ok
+        ? `🗺️ Marked (${pt.x.toFixed(1)}, ${pt.z.toFixed(1)}) as ${mapEditMode === 'free' ? 'Walkable' : 'Blocked'}`
+        : '⚠️ Point is outside mapped navigation bounds.');
+      return;
+    }
+    editingPoiId = null;
     pendingTagCoords = {
       x: Number(pt.x.toFixed(2)),
       y: Number(Math.max(1.1, pt.y + 0.5).toFixed(2)),
       z: Number(pt.z.toFixed(2))
     };
+    document.getElementById('poi-dialog-title').textContent = '📍 Tag New Spatial POI';
     document.getElementById('poi-coords-preview').textContent =
       `3D Coordinates: (${pendingTagCoords.x}, ${pendingTagCoords.y}, ${pendingTagCoords.z})`;
     document.getElementById('poi-name-input').value = '';
@@ -779,6 +904,21 @@ document.getElementById('poi-form').addEventListener('submit', (e) => {
   const description = document.getElementById('poi-desc-input').value.trim();
 
   if (!name) return;
+
+  if (editingPoiId) {
+    const existing = pois.find((p) => p.id === editingPoiId);
+    if (existing) {
+      existing.name = name;
+      existing.category = category;
+      existing.description = description || existing.description;
+    }
+    editingPoiId = null;
+    savePois();
+    poiDialog.close();
+    rebuildPoiVisuals();
+    showToast(`✅ Updated POI: "${name}"`);
+    return;
+  }
 
   const newPoi = {
     id: `poi-${Date.now()}`,
@@ -963,6 +1103,7 @@ function restoreDefaultDigitalTwin() {
   pois = structuredClone(DEFAULT_POIS);
   savePois();
   playerPos.set(0, EYE_HEIGHT, 7.6);
+  updateEnvironmentPill('sandbox');
   rebuildPoiVisuals();
   navigateToPoi('poi-meeting-4');
   showToast('🔄 Restored default Namma Space Digital Twin');
@@ -1151,13 +1292,21 @@ function drawMinimap() {
   const toCanvasX = (wx) => (wx + pathfinder.widthMeters / 2) * scaleX;
   const toCanvasY = (wz) => (wz + pathfinder.depthMeters / 2) * scaleZ;
 
-  minimapCtx.fillStyle = '#334155';
-  for (const obs of pathfinder.obstacles) {
-    const x = toCanvasX(obs.minX);
-    const y = toCanvasY(obs.minZ);
-    const w = (obs.maxX - obs.minX) * scaleX;
-    const h = (obs.maxZ - obs.minZ) * scaleZ;
-    minimapCtx.fillRect(x, y, Math.max(2, w), Math.max(2, h));
+  // Render occupancy grid cells (0=FREE, 1=OCCUPIED, 2=UNKNOWN)
+  const cellW = cw / pathfinder.cols;
+  const cellH = ch / pathfinder.rows;
+  for (let r = 0; r < pathfinder.rows; r++) {
+    for (let c = 0; c < pathfinder.cols; c++) {
+      const st = pathfinder.grid[r * pathfinder.cols + c];
+      if (st === 0) {
+        minimapCtx.fillStyle = '#162032';
+      } else if (st === 1) {
+        minimapCtx.fillStyle = '#475569';
+      } else {
+        minimapCtx.fillStyle = '#090e1a';
+      }
+      minimapCtx.fillRect(c * cellW, r * cellH, Math.ceil(cellW), Math.ceil(cellH));
+    }
   }
 
   if (currentPathPoints.length > 1) {
@@ -1319,6 +1468,86 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// --- 20. Phase 2.4 Viewer Toolbar, Map Editor, Minimap Toggle & Mobile Bar ---
+const layerState = { mesh: true, pointCloud: true, trajectory: true, pois: true, referenceGrid: true };
+
+function bindLayerBtn(id, key, onToggle) {
+  const btn = document.getElementById(id);
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    layerState[key] = !layerState[key];
+    btn.classList.toggle('active', layerState[key]);
+    if (onToggle) {
+      onToggle(layerState[key]);
+    } else {
+      setSceneLayerVisibility(currentModelGroup, { [key]: layerState[key] });
+    }
+  });
+}
+
+bindLayerBtn('btn-layer-mesh', 'mesh');
+bindLayerBtn('btn-layer-points', 'pointCloud');
+bindLayerBtn('btn-layer-traj', 'trajectory');
+bindLayerBtn('btn-layer-grid', 'referenceGrid');
+bindLayerBtn('btn-layer-pois', 'pois', (vis) => {
+  labelsVisible = vis;
+  poiMeshGroup.visible = vis;
+});
+
+document.getElementById('btn-cam-fit')?.addEventListener('click', () => fitCameraToModel('iso'));
+document.getElementById('btn-cam-top')?.addEventListener('click', () => fitCameraToModel('top'));
+document.getElementById('btn-cam-reset')?.addEventListener('click', () => fitCameraToModel('iso'));
+
+const btnMapFree = document.getElementById('btn-map-free');
+const btnMapBlock = document.getElementById('btn-map-block');
+function setMapEditMode(mode) {
+  mapEditMode = mapEditMode === mode ? null : mode;
+  btnMapFree?.classList.toggle('active-tool', mapEditMode === 'free');
+  btnMapBlock?.classList.toggle('active-tool', mapEditMode === 'block');
+  if (mapEditMode) toggleTagMode(false);
+  renderer.domElement.style.cursor = mapEditMode ? 'cell' : (isTagMode ? 'crosshair' : 'default');
+  if (mapEditMode) {
+    showToast(`🗺️ Map Edit: Click 3D floor to mark ${mapEditMode === 'free' ? 'Walkable (FREE)' : 'Blocked (OCCUPIED)'}`);
+  }
+}
+btnMapFree?.addEventListener('click', () => setMapEditMode('free'));
+btnMapBlock?.addEventListener('click', () => setMapEditMode('block'));
+document.getElementById('btn-map-undo')?.addEventListener('click', () => {
+  if (pathfinder.undoLastEdit()) {
+    showToast('↶ Undid last navigation map edit');
+  } else {
+    showToast('Nothing to undo');
+  }
+});
+document.getElementById('chk-allow-unknown')?.addEventListener('change', (e) => {
+  allowUnknownPaths = Boolean(e.target.checked);
+  if (activePoi) navigateToPoi(activePoi.id);
+});
+
+const minimapPanel = document.getElementById('minimap-panel');
+const btnToggleMinimap = document.getElementById('btn-toggle-minimap');
+if (window.innerWidth <= 768 && minimapPanel) {
+  minimapPanel.classList.add('collapsed');
+  if (btnToggleMinimap) btnToggleMinimap.textContent = '▴';
+}
+btnToggleMinimap?.addEventListener('click', () => {
+  if (!minimapPanel) return;
+  const collapsed = minimapPanel.classList.toggle('collapsed');
+  btnToggleMinimap.textContent = collapsed ? '▴' : '▾';
+});
+
+document.getElementById('mob-btn-scan')?.addEventListener('click', () => document.getElementById('btn-live-scan')?.click());
+document.getElementById('mob-btn-video')?.addEventListener('click', () => document.getElementById('btn-video-to-3d')?.click());
+document.getElementById('mob-btn-pois')?.addEventListener('click', () => sidebarEl.classList.toggle('collapsed-mobile'));
+document.getElementById('mob-btn-map')?.addEventListener('click', () => btnToggleMinimap?.click());
+document.getElementById('mob-btn-walk')?.addEventListener('click', () => document.getElementById('btn-first-person')?.click());
+
+document.querySelector('.dpad-stop')?.addEventListener('click', () => {
+  isAutoWalking = false;
+  moveKeys.forward = moveKeys.backward = moveKeys.left = moveKeys.right = false;
+  showToast('⏹️ Movement stopped');
 });
 
 rebuildPoiVisuals();

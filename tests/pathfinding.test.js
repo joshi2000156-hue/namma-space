@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { IndoorPathfinder } from '../src/pathfinding.js';
+import { IndoorPathfinder, CELL_STATE } from '../src/pathfinding.js';
 import { validateSceneGraph, isSceneUsable, countNonFinitePositions } from '../src/types/sceneSchema.js';
 
 test('1. Straight path on empty grid', () => {
@@ -125,4 +125,36 @@ test('12. Scene schema validation rejects malformed scenes and accepts valid one
   assert.equal(countNonFinitePositions(validScene.gaussian_splats), 0);
   // Too few splats -> not usable
   assert.equal(isSceneUsable(validScene), false);
+});
+
+test('13. Observed floor projection keeps unobserved cells UNKNOWN and manual map edit/undo works', () => {
+  const pf = new IndoorPathfinder(10, 10, 0.25);
+  pf.markAllUnknown();
+  assert.equal(pf.isWorldPointWalkable(0, 0), false);
+
+  const floorPts = [];
+  for (let x = -2.0; x <= 2.0; x += 0.2) {
+    floorPts.push(x, 0.02, 0.0);
+  }
+  pf.markObservedFloorFromPoints(floorPts, 0.0, 0.2);
+  assert.equal(pf.isWorldPointWalkable(0, 0), true);
+
+  const resUnknown = pf.findPathWithStatus(-1.5, 0, 4.0, 4.0, { allowUnknown: false });
+  assert.equal(resUnknown.status, 'unknown_target');
+  assert.equal(resUnknown.waypoints.length, 0);
+
+  assert.equal(pf.isWorldPointWalkable(3.0, 0.0), false);
+  pf.setCellStateWorld(3.0, 0.0, CELL_STATE.FREE, 0.3);
+  assert.equal(pf.isWorldPointWalkable(3.0, 0.0), true);
+  assert.equal(pf.undoLastEdit(), true);
+  assert.equal(pf.isWorldPointWalkable(3.0, 0.0), false);
+});
+
+test('14. Narrow passage between obstacles is navigated safely', () => {
+  const pf = new IndoorPathfinder(10, 10, 0.25);
+  pf.addObstacleBox(-0.5, -5, 0.5, -0.6, 0.1, 'NorthWall');
+  pf.addObstacleBox(-0.5, 0.6, 0.5, 5, 0.1, 'SouthWall');
+  const res = pf.findPathWithStatus(-3, 0, 3, 0);
+  assert.equal(res.status, 'ok');
+  assert.ok(res.waypoints.length >= 2);
 });
