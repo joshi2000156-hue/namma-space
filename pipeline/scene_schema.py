@@ -96,9 +96,11 @@ def validate_scene_graph(sg: Dict[str, Any]) -> Tuple[bool, List[str]]:
     if not isinstance(d, dict):
         errors.append("Missing room_dimensions")
     else:
-        for field in ("width_m", "depth_m", "height_m", "min_x", "max_x", "min_z", "max_z"):
+        for field in ("width_m", "depth_m", "min_x", "max_x", "min_z", "max_z"):
             if not _is_finite_number(d.get(field)):
                 errors.append(f"room_dimensions.{field} is missing or non-finite")
+        if d.get("height_m") is not None and not _is_finite_number(d.get("height_m")):
+            errors.append("room_dimensions.height_m must be a finite number or None")
         if _is_finite_number(d.get("width_m")) and d["width_m"] < 0.5:
             errors.append(f"room_dimensions.width_m is unrealistically small: {d['width_m']}m")
         if _is_finite_number(d.get("depth_m")) and d["depth_m"] < 0.5:

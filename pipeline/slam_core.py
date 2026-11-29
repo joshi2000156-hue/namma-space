@@ -605,6 +605,147 @@ def regularize_room(P: np.ndarray):
     return Q, T
 
 
+def fuse_observations(
+    observations: list,
+    voxel_size: float = 0.035,
+    min_multiview_voxels: int = 500,
+    max_points: int = 240000,
+) -> tuple:
+    """
+    Observation-aware multi-view voxel fusion.
+    Counts distinct `frame_id` support per voxel (NOT raw point count) so 100 duplicate
+    points from 1 frame count as 1 observation, not 100.
+    Computes confidence-weighted voxel centroids and preserves legitimate single-view
+    points when multi-view support is unavailable.
+    Returns (Pm, Cm, stats_dict).
+    """
+    pts_list, col_list, fid_list, w_list = [], [], [], []
+    distinct_frames = set()
+
+    for obs in observations:
+        pts = np.asarray(obs.get("points", []), dtype=np.float64)
+        if pts.ndim == 1 and len(pts) % 3 == 0:
+            pts = pts.reshape(-1, 3)
+        if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0:
+            continue
+
+        cols = np.asarray(obs.get("colors", []), dtype=np.float64)
+        if cols.ndim == 1 and len(cols) == len(pts) * 3:
+            cols = cols.reshape(-1, 3)
+        elif cols.shape != pts.shape:
+            cols = np.full_like(pts, 0.72)
+
+        valid = np.isfinite(pts).all(axis=1) & (np.abs(pts).max(axis=1) < 500.0) & np.isfinite(cols).all(axis=1)
+        pts, cols = pts[valid], cols[valid]
+        if len(pts) == 0:
+            continue
+        if cols.max() > 1.0:
+            cols = cols / 255.0
+        cols = np.clip(cols, 0.0, 1.0)
+
+        fid = int(obs.get("frame_id", 0))
+        conf = float(np.clip(obs.get("tracking_confidence", 1.0), 0.1, 1.0))
+        distinct_frames.add(fid)
+        pts_list.append(pts)
+        col_list.append(cols)
+        fid_list.append(np.full(len(pts), fid, dtype=np.int64))
+        w_list.append(np.full(len(pts), conf, dtype=np.float64))
+
+    if not pts_list:
+        return np.zeros((0, 3)), np.zeros((0, 3)), {
+            "raw_point_count": 0,
+            "fused_voxel_count": 0,
+            "independent_frame_count": 0,
+            "multiview_voxel_count": 0,
+            "single_view_voxel_count": 0,
+            "multiview_ratio": 0.0,
+            "multiview_filter_applied": False,
+        }
+
+    P = np.concatenate(pts_list)
+    C = np.concatenate(col_list)
+    F = np.concatenate(fid_list)
+    W = np.concatenate(w_list)
+
+    vs = float(max(0.01, voxel_size))
+    keys = np.floor(P / vs).astype(np.int64)
+    uniq_keys, inv = np.unique(keys, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    nv = len(uniq_keys)
+
+    # Count DISTINCT frame_ids per voxel (NOT raw point count)
+    vf_pairs = np.column_stack([inv, F])
+    uniq_vf = np.unique(vf_pairs, axis=0)
+    frame_support = np.bincount(uniq_vf[:, 0], minlength=nv)
+
+    # Confidence-weighted centroids
+    w_sum = np.bincount(inv, weights=W, minlength=nv)
+    w_safe = np.maximum(1e-9, w_sum)[:, None]
+    Pm = np.stack([np.bincount(inv, weights=P[:, k] * W, minlength=nv) for k in range(3)], axis=1) / w_safe
+    Cm = np.stack([np.bincount(inv, weights=C[:, k] * W, minlength=nv) for k in range(3)], axis=1) / w_safe
+
+    mv_mask = frame_support >= 2
+    mv_count = int(mv_mask.sum())
+    sv_count = int(nv - mv_count)
+    filter_applied = mv_count >= int(min_multiview_voxels)
+    if filter_applied:
+        Pm, Cm, support_sel = Pm[mv_mask], Cm[mv_mask], frame_support[mv_mask]
+    else:
+        support_sel = frame_support
+
+    if len(Pm) > max_points:
+        top = np.argsort(-support_sel)[:max_points]
+        Pm, Cm = Pm[top], Cm[top]
+
+    return Pm, Cm, {
+        "raw_point_count": int(len(P)),
+        "fused_voxel_count": int(len(Pm)),
+        "independent_frame_count": int(len(distinct_frames)),
+        "multiview_voxel_count": mv_count,
+        "single_view_voxel_count": sv_count,
+        "multiview_ratio": round(mv_count / max(1, nv), 3),
+        "multiview_filter_applied": bool(filter_applied),
+    }
+
+
+def analyze_pose_consistency(trajectory: list, confidences: list = None) -> dict:
+    """Computes trajectory consistency & loop-closure candidate metrics without altering poses."""
+    if not trajectory or len(trajectory) < 2:
+        return {
+            "total_distance_m": 0.0,
+            "endpoint_drift_m": None,
+            "loop_closure_candidate": False,
+            "max_step_m": 0.0,
+            "mean_tracking_confidence": round(float(np.mean(confidences)), 3) if confidences else None,
+            "min_tracking_confidence": round(float(np.min(confidences)), 3) if confidences else None,
+        }
+
+    T = np.asarray(trajectory, dtype=np.float64)
+    steps = np.linalg.norm(np.diff(T, axis=0), axis=1)
+    total_dist = float(np.sum(steps))
+    max_step = float(np.max(steps)) if len(steps) else 0.0
+
+    loop_candidate = False
+    endpoint_drift = None
+    if len(T) >= 6 and total_dist > 1.0:
+        early = T[: max(2, len(T) // 3)]
+        late = T[max(2, (2 * len(T)) // 3) :]
+        dists = np.linalg.norm(late[:, None, :] - early[None, :, :], axis=2)
+        min_revisit = float(np.min(dists))
+        if min_revisit < 0.45:
+            loop_candidate = True
+            endpoint_drift = round(min_revisit, 3)
+
+    return {
+        "total_distance_m": round(total_dist, 3),
+        "endpoint_drift_m": endpoint_drift,
+        "loop_closure_candidate": bool(loop_candidate),
+        "max_step_m": round(max_step, 3),
+        "mean_tracking_confidence": round(float(np.mean(confidences)), 3) if confidences else None,
+        "min_tracking_confidence": round(float(np.min(confidences)), 3) if confidences else None,
+    }
+
+
 def _empty_surface_mesh(confidence: float = 0.0, voxel_size: float = 0.08) -> dict:
     return {
         "vertices": [],
@@ -629,6 +770,7 @@ def build_surface_mesh(
     colors: np.ndarray = None,
     voxel_size: float = 0.08,
     max_voxels: int = 35000,
+    normal_consistency: bool = True,
 ) -> dict:
     """
     Reconstructs a conservative, gap-respecting triangle surface mesh from fused 3D points
@@ -682,11 +824,54 @@ def build_surface_mesh(
     # Map integer voxel coordinates -> vertex index
     voxel_map = {tuple(int(x) for x in k): idx for idx, k in enumerate(uniq_keys)}
 
+    # Local PCA surface normals & planarity per voxel for surface consistency
+    N_local = np.zeros_like(V)
+    planarity = np.zeros(nv, dtype=np.float64)
+    if normal_consistency and nv >= 6:
+        nb_r2 = (1.55 * vs) ** 2
+        for (x, y, z), vid in voxel_map.items():
+            v_cur = V[vid]
+            nb_ids = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        nid = voxel_map.get((x + dx, y + dy, z + dz))
+                        if nid is not None:
+                            d = V[nid] - v_cur
+                            if np.dot(d, d) <= nb_r2:
+                                nb_ids.append(nid)
+            if len(nb_ids) >= 4:
+                pts_nb = V[nb_ids]
+                centered = pts_nb - pts_nb.mean(axis=0)
+                cov = centered.T @ centered
+                eigvals, eigvecs = np.linalg.eigh(cov)
+                N_local[vid] = eigvecs[:, 0]
+                if eigvals[2] > 1e-9:
+                    planarity[vid] = (eigvals[1] - eigvals[0]) / eigvals[2]
+
     max_edge_sq = (2.6 * vs) ** 2
     seen_tris = set()
     tris = []
+    rejected_inconsistent = 0
+
+    def _edge_consistent(u_idx: int, v_idx: int) -> bool:
+        if not normal_consistency:
+            return True
+        if planarity[u_idx] > 0.25 and planarity[v_idx] > 0.25:
+            diff = V[v_idx] - V[u_idx]
+            dist = float(np.linalg.norm(diff))
+            if dist > 1e-6:
+                u_dir = diff / dist
+                p2p_u = abs(float(np.dot(u_dir, N_local[u_idx])))
+                p2p_v = abs(float(np.dot(u_dir, N_local[v_idx])))
+                # Reject edges jumping perpendicularly between two close parallel surfaces
+                # (90-deg corners have p2p ~ 0 on at least one side, so corners are preserved!)
+                if p2p_u > 0.72 and p2p_v > 0.72:
+                    return False
+        return True
 
     def _try_add_tri(a: int, b: int, c: int):
+        nonlocal rejected_inconsistent
         if a == b or b == c or a == c:
             return
         key = tuple(sorted((a, b, c)))
@@ -704,6 +889,9 @@ def build_surface_mesh(
             return
         cross = np.cross(e1, e2)
         if np.dot(cross, cross) < 1e-12:
+            return
+        if not (_edge_consistent(a, b) and _edge_consistent(b, c) and _edge_consistent(a, c)):
+            rejected_inconsistent += 1
             return
         seen_tris.add(key)
         tris.append((a, b, c))
@@ -821,6 +1009,8 @@ def build_surface_mesh(
             "surface_area_m2": round(surface_area_m2, 2),
             "connected_components": int(connected_components),
             "mesh_density_tri_per_m2": round(mesh_density, 1),
+            "rejected_inconsistent_triangles": int(rejected_inconsistent),
+            "observed_coverage": "unknown",
             "scale_note": "relative_assumed",
         },
     }
@@ -828,48 +1018,61 @@ def build_surface_mesh(
 
 def finalize_live_surface(payload: dict) -> dict:
     """
-    Shared finalization for live scanning: takes accumulated points/colors from the live
-    scanner, applies the same outlier filtering & voxel fusion as offline video scans,
+    Shared observation-aware finalization for live scanning.
+    Accepts `observations` (frame-indexed batches with frame_id, tracking_confidence, points, colors)
+    or legacy flat `positions`/`colors` (+ optional `frame_ids`), runs `fuse_observations()`,
     and builds a validated surface mesh.
     """
-    pos_flat = payload.get("positions", [])
-    col_flat = payload.get("colors", [])
     voxel_size = float(payload.get("voxel_size_m", 0.08))
+    observations = payload.get("observations")
+    trajectory = payload.get("trajectory") or []
 
-    if not pos_flat or len(pos_flat) < 27 or len(pos_flat) % 3 != 0:
-        return {"status": "ok", "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)]}
+    if not observations:
+        pos_flat = payload.get("positions", [])
+        col_flat = payload.get("colors", [])
+        frame_ids = payload.get("frame_ids")
+        if not pos_flat or len(pos_flat) < 27 or len(pos_flat) % 3 != 0:
+            return {"status": "ok", "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)]}
 
-    P = np.asarray(pos_flat, dtype=np.float64).reshape(-1, 3)
-    valid = np.isfinite(P).all(axis=1) & (np.abs(P).max(axis=1) < 500.0)
-    if col_flat and len(col_flat) == len(pos_flat):
-        C = np.asarray(col_flat, dtype=np.float64).reshape(-1, 3)
-        valid &= np.isfinite(C).all(axis=1)
-        P, C = P[valid], C[valid]
-        if len(C) > 0 and C.max() > 1.0:
-            C = C / 255.0
-        C = np.clip(C, 0.0, 1.0)
-    else:
-        P = P[valid]
-        C = np.full_like(P, 0.72)
+        P = np.asarray(pos_flat, dtype=np.float64).reshape(-1, 3)
+        C = (
+            np.asarray(col_flat, dtype=np.float64).reshape(-1, 3)
+            if col_flat and len(col_flat) == len(pos_flat)
+            else np.full_like(P, 0.72)
+        )
+        if frame_ids and len(frame_ids) == len(P):
+            fids = np.asarray(frame_ids, dtype=np.int64)
+            observations = []
+            for fid in np.unique(fids):
+                m = fids == fid
+                observations.append({
+                    "frame_id": int(fid),
+                    "points": P[m],
+                    "colors": C[m],
+                    "tracking_confidence": 1.0,
+                })
+        else:
+            observations = [{"frame_id": 0, "points": P, "colors": C, "tracking_confidence": 1.0}]
 
-    if len(P) < 12:
-        return {"status": "ok", "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)]}
-
-    # Multi-view voxel fusion (matches process_scan() fusion stage)
-    vs_fuse = 0.035
-    keys = np.floor(P / vs_fuse).astype(np.int64)
-    _, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
-    inv = inv.ravel()
-    nv = len(cnt)
-    cf = cnt.astype(np.float64)
-    Pm = np.stack([np.bincount(inv, P[:, k], nv) for k in range(3)], axis=1) / cf[:, None]
-    Cm = np.stack([np.bincount(inv, C[:, k], nv) for k in range(3)], axis=1) / cf[:, None]
-    sel = cnt >= 2
-    if sel.sum() >= 1000:
-        Pm, Cm = Pm[sel], Cm[sel]
+    Pm, Cm, fusion_stats = fuse_observations(observations, voxel_size=0.035, min_multiview_voxels=500)
+    if len(Pm) < 12:
+        return {
+            "status": "ok",
+            "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)],
+            "fusion_stats": fusion_stats,
+            "fused_point_count": int(len(Pm)),
+        }
 
     mesh = build_surface_mesh(Pm, Cm, voxel_size=voxel_size)
-    return {"status": "ok", "surface_meshes": [mesh], "fused_point_count": int(len(Pm))}
+    confs = [float(o.get("tracking_confidence", 1.0)) for o in observations if "tracking_confidence" in o]
+    pose_consistency = analyze_pose_consistency(trajectory, confs)
+    return {
+        "status": "ok",
+        "surface_meshes": [mesh],
+        "fused_point_count": int(len(Pm)),
+        "fusion_stats": fusion_stats,
+        "pose_consistency": pose_consistency,
+    }
 
 
 # ---------------------------------------------------------------------- live endpoint
@@ -955,7 +1158,8 @@ def process_scan(S, payload: dict) -> dict:
         cam_height_m=float(payload.get("cam_height_m", CAM_HEIGHT_M)),
         init_pitch_deg=float(payload.get("init_pitch_deg", INIT_PITCH_DEG)),
     )
-    pts_all, col_all = [], []
+    observations = []
+    frame_confs = []
     raw_dets = []
     yolo_stride = max(1, n_in // 12)
     last_kf_pos = None
@@ -971,13 +1175,14 @@ def process_scan(S, payload: dict) -> dict:
             10 + int((idx + 1) / n_in * 82),
             "Building 3D map",
             f"Processing frame {idx + 1} of {n_in}",
-            idx + 1, n_in, sum(len(p) for p in pts_all),
+            idx + 1, n_in, sum(len(o["points"]) for o in observations),
         )
         if out is None:
             continue
 
         # Keyframe selection: fuse if first frame, moved >= 0.02m, rotated >= 1.5 deg, or >= 3 frames elapsed
-        conf = out["telemetry"].get("tracking_confidence", 1.0)
+        conf = float(out["telemetry"].get("tracking_confidence", 1.0))
+        frame_confs.append(conf)
         pos_now = out["pos"]
         yaw_now = out["yaw"]
         is_kf = (
@@ -987,8 +1192,12 @@ def process_scan(S, payload: dict) -> dict:
             or abs(yaw_now - last_kf_yaw) >= math.radians(1.5)
         )
         if is_kf and conf >= 0.30 and len(out["points"]) > 0:
-            pts_all.append(out["points"])
-            col_all.append(out["colors"])
+            observations.append({
+                "frame_id": int(idx),
+                "points": out["points"],
+                "colors": out["colors"],
+                "tracking_confidence": conf,
+            })
             last_kf_pos = pos_now.copy()
             last_kf_yaw = yaw_now
             keyframe_fused_count += 1
@@ -996,48 +1205,18 @@ def process_scan(S, payload: dict) -> dict:
         if idx % yolo_stride == 0:
             raw_dets.extend(sess.detect(out))
 
-    if sess.n < 3 or not pts_all:
+    if sess.n < 3 or not observations:
         raise ValueError(
             "Could not track the camera (too few matching features). Film slowly with good light, "
             "keep textured surfaces in view, and avoid pure blank walls."
         )
 
-    P = np.concatenate(pts_all).astype(np.float64)
-    C = np.concatenate(col_all).astype(np.float64)
-
-    # Filter non-finite or extreme outlier coordinates before voxelization
-    valid_mask = np.isfinite(P).all(axis=1) & (np.abs(P).max(axis=1) < 500.0)
-    P, C = P[valid_mask], C[valid_mask]
-    if len(P) == 0:
-        raise ValueError("Reconstruction produced no valid finite 3D points.")
-
     quality_warnings = []
-
-    # Voxel fusion; voxels observed from only one frame are floaters -> dropped
-    vs = 0.025
-    keys = np.floor(P / vs).astype(np.int64)
-    keys -= keys.min(axis=0)
-    span = keys.max(axis=0) + 1
-    # C-14 fix: guard against int64 overflow on large bounding boxes
-    if int(span[0]) * int(span[1]) * int(span[2]) < (1 << 62):
-        flat = (keys[:, 0] * span[1] + keys[:, 1]) * span[2] + keys[:, 2]
-        _, inv, cnt = np.unique(flat, return_inverse=True, return_counts=True)
-    else:
-        _, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
-    inv = inv.ravel()
-    nv = len(cnt)
-    cf = cnt.astype(np.float64)
-    Pm = np.stack([np.bincount(inv, P[:, k], nv) for k in range(3)], 1) / cf[:, None]
-    Cm = np.stack([np.bincount(inv, C[:, k], nv) for k in range(3)], 1) / cf[:, None] / 255.0
-    sel = cnt >= 2
-    # H-03 fix: lower fallback threshold to 1000 and record quality warning
-    if sel.sum() < 1000:
-        sel = np.ones(nv, dtype=bool)
-        quality_warnings.append("Low multi-view voxel density; single-frame points retained.")
-    Pm, Cm, cf = Pm[sel], Cm[sel], cf[sel]
-    if len(Pm) > 240000:
-        top = np.argsort(-cf)[:240000]
-        Pm, Cm = Pm[top], Cm[top]
+    Pm, Cm, fusion_stats = fuse_observations(observations, voxel_size=0.025, min_multiview_voxels=500, max_points=240000)
+    if len(Pm) == 0:
+        raise ValueError("Reconstruction produced no valid finite 3D points.")
+    if not fusion_stats["multiview_filter_applied"]:
+        quality_warnings.append("Low independent multi-view voxel support; single-view points retained.")
 
     # H-07 fix: skip room regularization on sparse point clouds (< 5000 pts)
     if len(Pm) >= 5000:
@@ -1052,9 +1231,10 @@ def process_scan(S, payload: dict) -> dict:
 
     min_x, max_x = [round(float(np.percentile(Pm[:, 0], q)), 2) for q in (2, 98)]
     min_z, max_z = [round(float(np.percentile(Pm[:, 2], q)), 2) for q in (2, 98)]
-    height_m = round(float(np.percentile(Pm[:, 1], 98)), 2)
-    width_m = round(max(1.8, max_x - min_x), 2)
-    depth_m = round(max(1.8, max_z - min_z), 2)
+    min_y, max_y = [round(float(np.percentile(Pm[:, 1], q)), 2) for q in (2, 98)]
+    height_m = round(max_y - min_y, 2) if (max_y - min_y) >= 0.2 else None
+    width_m = round(max(0.01, max_x - min_x), 2)
+    depth_m = round(max(0.01, max_z - min_z), 2)
 
     # C-08 fix: compute realistic coverage metrics instead of hardcoding 100%
     # Angular coverage: spread of yaw angles across the trajectory
@@ -1113,6 +1293,7 @@ def process_scan(S, payload: dict) -> dict:
 
     S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
     surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
+    pose_consistency = analyze_pose_consistency(sess.trajectory, frame_confs)
 
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
@@ -1157,6 +1338,9 @@ def process_scan(S, payload: dict) -> dict:
             "regularization_confidence": regularization_confidence,
             "surface_confidence": surface_mesh["quality"]["confidence"],
             "surface_triangle_count": surface_mesh["triangle_count"],
+            "observed_coverage": "unknown",
+            "fusion_stats": fusion_stats,
+            "pose_consistency": pose_consistency,
             "warnings": quality_warnings,
         },
         "gaussian_splats": {

@@ -127,10 +127,13 @@ export function validateSceneGraph(sg) {
   if (!d || typeof d !== 'object') {
     errors.push('Missing room_dimensions');
   } else {
-    for (const field of ['width_m', 'depth_m', 'height_m', 'min_x', 'max_x', 'min_z', 'max_z']) {
+    for (const field of ['width_m', 'depth_m', 'min_x', 'max_x', 'min_z', 'max_z']) {
       if (typeof d[field] !== 'number' || !Number.isFinite(d[field])) {
         errors.push(`room_dimensions.${field} is missing or non-finite`);
       }
+    }
+    if (d.height_m !== null && d.height_m !== undefined && (typeof d.height_m !== 'number' || !Number.isFinite(d.height_m))) {
+      errors.push('room_dimensions.height_m must be a finite number or null');
     }
     if (typeof d.width_m === 'number' && d.width_m < 0.5) {
       errors.push(`room_dimensions.width_m is unrealistically small: ${d.width_m}m`);

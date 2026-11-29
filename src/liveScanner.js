@@ -108,8 +108,11 @@ export class LiveGuidedScanner {
     this.pointPositions = new Float32Array(MAX_MAP_POINTS * 3);
     this.pointColors = new Float32Array(MAX_MAP_POINTS * 3);
     this.pointScales = new Float32Array(MAX_MAP_POINTS);
+    this.pointFrameIds = new Int32Array(MAX_MAP_POINTS);
     this.pointCount = 0;
     this.writeCursor = 0;
+    this.minY = Infinity;
+    this.maxY = -Infinity;
 
     this.pointsGeometry = null;
     this.pointsMesh = null;
@@ -118,6 +121,8 @@ export class LiveGuidedScanner {
 
     this.minX = -1.5;
     this.maxX = 1.5;
+    this.minY = Infinity;
+    this.maxY = -Infinity;
     this.minZ = -2.5;
     this.maxZ = 1.0;
 
@@ -394,6 +399,8 @@ export class LiveGuidedScanner {
 
     this.minX = -1.5;
     this.maxX = 1.5;
+    this.minY = Infinity;
+    this.maxY = -Infinity;
     this.minZ = -2.5;
     this.maxZ = 1.0;
 
@@ -638,7 +645,8 @@ export class LiveGuidedScanner {
             this._setCameraPose(data.pose.position, data.pose.yaw, data.pose.pitch, data.pose.distance_m);
           }
           if (Array.isArray(data.points_xyz) && data.points_xyz.length > 0) {
-            this._ingestWorldPoints(data.points_xyz, data.colors_rgb);
+            const obsFrameId = typeof data.frame_seq === 'number' ? data.frame_seq : (this.emitPassIndex + 1);
+            this._ingestWorldPoints(data.points_xyz, data.colors_rgb, obsFrameId);
             this.hasBackendDepth = true;
             if (this.sectorCountEl) {
               this.sectorCountEl.textContent = statusMessages[reason] || 'Scanning ✓';
@@ -674,7 +682,7 @@ export class LiveGuidedScanner {
     }
   }
 
-  _ingestWorldPoints(xyz, rgb) {
+  _ingestWorldPoints(xyz, rgb, frameId = 0) {
     if (!this.pointsGeometry) return;
     const n = Math.floor(xyz.length / 3);
     for (let i = 0; i < n; i++) {
@@ -690,8 +698,11 @@ export class LiveGuidedScanner {
       this.pointColors[i3 + 1] = rgb[s3 + 1] / 255.0;
       this.pointColors[i3 + 2] = rgb[s3 + 2] / 255.0;
       this.pointScales[this.writeCursor] = 0.016;
+      this.pointFrameIds[this.writeCursor] = frameId;
       if (x < this.minX) this.minX = x;
       if (x > this.maxX) this.maxX = x;
+      if (y < this.minY) this.minY = y;
+      if (y > this.maxY) this.maxY = y;
       if (z < this.minZ) this.minZ = z;
       if (z > this.maxZ) this.maxZ = z;
       this.writeCursor = (this.writeCursor + 1) % MAX_MAP_POINTS;
@@ -925,6 +936,7 @@ export class LiveGuidedScanner {
     const colors = new Array(exportedCount * 3);
     const scales = new Array(exportedCount);
     const opacities = new Array(exportedCount);
+    const frameIds = new Array(exportedCount);
 
     for (let i = 0, outIdx = 0; i < count && outIdx < exportedCount; i += stride, outIdx++) {
       const i3 = i * 3;
@@ -939,10 +951,14 @@ export class LiveGuidedScanner {
 
       scales[outIdx] = Number((this.pointScales[i] || 0.014).toFixed(4));
       opacities[outIdx] = 0.96;
+      frameIds[outIdx] = this.pointFrameIds[i] || 0;
     }
 
-    const widthM = Math.max(2.4, Number((this.maxX - this.minX).toFixed(2)));
-    const depthM = Math.max(2.4, Number((this.maxZ - this.minZ).toFixed(2)));
+    // Use actual observed bounds without fabricating 2.4m minimum or 2.65m height
+    const widthM = Number(Math.max(0.01, this.maxX - this.minX).toFixed(2));
+    const depthM = Number(Math.max(0.01, this.maxZ - this.minZ).toFixed(2));
+    const observedSpanY = Number.isFinite(this.minY) && Number.isFinite(this.maxY) ? (this.maxY - this.minY) : 0;
+    const heightM = observedSpanY >= 0.2 ? Number(observedSpanY.toFixed(2)) : null;
     const areaM2 = Number((widthM * depthM).toFixed(1));
 
     const trajectoryCoords = this.trajectoryPoints.map((pt) => [
@@ -951,27 +967,25 @@ export class LiveGuidedScanner {
       Number(pt.z.toFixed(3))
     ]);
 
+    // Do not invent a synthetic Room Center POI if no real object/landmark was detected
     const pois = [...this.detectedPois];
-    if (pois.length === 0) {
-      pois.push({
-        id: 'slam_poi_origin',
-        name: 'Scanned Room Center',
-        category: 'Room',
-        description: `Live RGB-D SLAM Reconstruction (${count.toLocaleString()} map points, ${this.distanceTravelled.toFixed(1)}m trajectory)`,
-        keywords: ['room', 'center', 'slam', 'scan'],
-        position: [0.0, 0.85, -1.6],
-        color: '#38bdf8'
-      });
-    }
 
     let surfaceMeshes = [];
+    let fusionStats = null;
+    let poseConsistency = null;
     const qualityWarnings = [];
     try {
-      this.onStatus('Reconstructing 3D surface mesh from fused scan points…');
+      this.onStatus('Reconstructing 3D surface mesh from observation-aware fused scan…');
       const surfResp = await fetch(`${API_BASE}/api/finalize-surface`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ positions, colors, voxel_size_m: 0.08 }),
+        body: JSON.stringify({
+          positions,
+          colors,
+          frame_ids: frameIds,
+          trajectory: trajectoryCoords,
+          voxel_size_m: 0.08
+        }),
         signal: AbortSignal.timeout(12000)
       });
       if (surfResp.ok) {
@@ -979,6 +993,8 @@ export class LiveGuidedScanner {
         if (Array.isArray(surfData.surface_meshes)) {
           surfaceMeshes = surfData.surface_meshes;
         }
+        fusionStats = surfData.fusion_stats || null;
+        poseConsistency = surfData.pose_consistency || null;
       } else {
         qualityWarnings.push(`Surface meshing returned HTTP ${surfResp.status}; rendering point cloud only.`);
       }
@@ -996,7 +1012,8 @@ export class LiveGuidedScanner {
       room_dimensions: {
         width_m: widthM,
         depth_m: depthM,
-        height_m: 2.65,
+        height_m: heightM,
+        height_is_observed: heightM !== null,
         floor_area_m2: areaM2,
         is_estimate: true,
         scale_note: 'relative_assumed',
@@ -1021,6 +1038,9 @@ export class LiveGuidedScanner {
         depth_confidence: 'relative_assumed',
         surface_confidence: surfaceMeshes[0]?.quality?.confidence ?? null,
         surface_triangle_count: surfaceMeshes[0]?.triangle_count ?? 0,
+        observed_coverage: 'unknown',
+        fusion_stats: fusionStats,
+        pose_consistency: poseConsistency,
         warnings: qualityWarnings
       },
       gaussian_splats: {

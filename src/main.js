@@ -397,7 +397,7 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
   playerPos.set(0, EYE_HEIGHT, 0.35);
   avatarGroup.position.set(playerPos.x, 0, playerPos.z);
   avatarGroup.visible = false;
-  camera.position.set(cx + 0.6, Math.max(3.2, dims.height_m * 1.25), cz + 3.2);
+  camera.position.set(cx + 0.6, Math.max(3.2, (dims.height_m || 2.5) * 1.25), cz + 3.2);
   orbitControls.target.set(cx, 0.9, cz);
   orbitControls.update();
 

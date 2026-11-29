@@ -233,6 +233,67 @@ class TestSlamPipeline(unittest.TestCase):
         self.assertIn("wall", classes)
         self.assertEqual(sg["gaussian_splats"]["positions"], pos_copy)
 
+    def test_observation_aware_fusion_counts_distinct_frames_not_duplicates(self):
+        pts = np.array([[0.01, 0.01, 0.01]] * 100, dtype=np.float64)
+        cols = np.full_like(pts, 0.5)
+        # 100 duplicates from frame 1 -> must NOT count as multi-view
+        _, _, stats_dup = slam_core.fuse_observations([
+            {"frame_id": 1, "points": pts, "colors": cols, "tracking_confidence": 0.9}
+        ], voxel_size=0.04, min_multiview_voxels=1)
+        self.assertEqual(stats_dup["independent_frame_count"], 1)
+        self.assertEqual(stats_dup["multiview_voxel_count"], 0)
+        self.assertFalse(stats_dup["multiview_filter_applied"])
+
+        # Same voxel observed from frame 1 and frame 2 -> multi-view support = 1 voxel
+        _, _, stats_mv = slam_core.fuse_observations([
+            {"frame_id": 1, "points": pts[:1], "colors": cols[:1], "tracking_confidence": 0.9},
+            {"frame_id": 2, "points": pts[:1], "colors": cols[:1], "tracking_confidence": 0.8},
+        ], voxel_size=0.04, min_multiview_voxels=1)
+        self.assertEqual(stats_mv["independent_frame_count"], 2)
+        self.assertEqual(stats_mv["multiview_voxel_count"], 1)
+        self.assertTrue(stats_mv["multiview_filter_applied"])
+
+    def test_close_parallel_surfaces_not_bridged_and_room_corner_preserved(self):
+        # Two close parallel walls at z=0.0 and z=0.14m (within 2.6*0.08=0.208m)
+        xs, ys = np.meshgrid(np.linspace(0.0, 0.48, 7), np.linspace(0.0, 0.48, 7))
+        w1 = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(49)])
+        w2 = np.column_stack([xs.ravel(), ys.ravel(), np.full(49, 0.14)])
+        mesh_par = slam_core.build_surface_mesh(np.vstack([w1, w2]), voxel_size=0.08, normal_consistency=True)
+        ok, errs = validate_surface_mesh(mesh_par)
+        self.assertTrue(ok, msg=f"Parallel wall mesh invalid: {errs}")
+        self.assertGreaterEqual(mesh_par["quality"]["connected_components"], 2)
+        self.assertGreater(mesh_par["quality"]["rejected_inconsistent_triangles"], 0)
+
+        # 3 perpendicular surfaces forming a room corner: floor (y=0) + wallA (z=0) + wallB (x=0)
+        fx, fz = np.meshgrid(np.linspace(0.0, 0.48, 7), np.linspace(0.0, 0.48, 7))
+        floor = np.column_stack([fx.ravel(), np.zeros(49), fz.ravel()])
+        wa = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(49)])
+        wb = np.column_stack([np.zeros(49), ys.ravel(), xs.ravel()])
+        mesh_corner = slam_core.build_surface_mesh(np.vstack([floor, wa, wb]), voxel_size=0.08, normal_consistency=True)
+        ok2, _ = validate_surface_mesh(mesh_corner)
+        self.assertTrue(ok2)
+        self.assertEqual(mesh_corner["quality"]["connected_components"], 1)
+
+    def test_missing_rectangular_region_and_pose_consistency(self):
+        # Floor 1.2m x 1.2m with a 0.5m x 0.5m rectangular hole in the center
+        xs, zs = np.meshgrid(np.linspace(-0.6, 0.6, 16), np.linspace(-0.6, 0.6, 16))
+        pts = np.column_stack([xs.ravel(), np.zeros(256), zs.ravel()])
+        hole = (np.abs(pts[:, 0]) < 0.25) & (np.abs(pts[:, 2]) < 0.25)
+        pts = pts[~hole]
+        mesh = slam_core.build_surface_mesh(pts, voxel_size=0.08, normal_consistency=True)
+        V = np.array(mesh["vertices"]).reshape(-1, 3)
+        idx = np.array(mesh["indices"]).reshape(-1, 3)
+        # No triangle centroid should fall inside the missing 0.3x0.3 inner hole
+        centroids = V[idx].mean(axis=1)
+        inside_hole = (np.abs(centroids[:, 0]) < 0.15) & (np.abs(centroids[:, 2]) < 0.15)
+        self.assertEqual(int(inside_hole.sum()), 0)
+
+        # Pose consistency loop-closure detection
+        traj = [[0.0, 1.4, 0.0], [0.5, 1.4, 0.0], [1.0, 1.4, -0.5], [0.5, 1.4, -0.5], [0.1, 1.4, -0.1], [0.05, 1.4, 0.05]]
+        pc = slam_core.analyze_pose_consistency(traj, [0.8] * len(traj))
+        self.assertTrue(pc["loop_closure_candidate"])
+        self.assertIsNotNone(pc["endpoint_drift_m"])
+
 
 if __name__ == "__main__":
     unittest.main()
