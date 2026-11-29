@@ -431,5 +431,75 @@ class TestSlamPipeline(unittest.TestCase):
         np.testing.assert_allclose(Q_d, sparse)
 
 
+    def test_phase27b_slam_reliability_confidence_and_fusion_consistency(self):
+        class MockS:
+            YOLO_MODEL = None
+
+            @staticmethod
+            def decode_base64_image(b64):
+                return server.decode_base64_image(b64)
+
+            @staticmethod
+            def compute_raw_midas_inverse_depth(bgr, grid_w=128, grid_h=96):
+                grad = np.linspace(0.2, 0.85, grid_w, dtype=np.float32)
+                return np.tile(grad, (grid_h, 1))
+
+            @staticmethod
+            def detect_objects(bgr):
+                return []
+
+            @staticmethod
+            def update_progress(*args, **kwargs):
+                pass
+
+        # A. Stationary camera -> pure rotation / zero translation, pose_confidence < tracking_confidence
+        rng = np.random.default_rng(7)
+        tex = np.zeros((240, 320, 3), dtype=np.uint8)
+        for y in range(0, 240, 24):
+            for x in range(0, 320, 24):
+                if ((x // 24) + (y // 24)) % 2 == 0:
+                    tex[y:y+24, x:x+24] = 195
+        tex = np.clip(tex.astype(np.int16) + rng.integers(-20, 20, tex.shape), 0, 255).astype(np.uint8)
+
+        sess = slam_core.SlamSession(MockS, gw=64, gh=48)
+        out1 = sess.process(tex, with_points=False)
+        out2 = sess.process(tex, with_points=False)
+        self.assertIsNotNone(out1)
+        self.assertIsNotNone(out2)
+        self.assertTrue(out2["telemetry"]["is_pure_rotation"])
+        self.assertLess(out2["telemetry"]["pose_confidence"], out2["telemetry"]["tracking_confidence"])
+        self.assertLess(out2["telemetry"]["depth_evidence_confidence"], 0.6)
+
+        # B/C. Synthetic forward & sideways translation parallax (shifted textured image)
+        shifted = np.roll(tex, shift=12, axis=1)
+        out3 = sess.process(shifted, with_points=False)
+        self.assertIsNotNone(out3)
+        self.assertIn("depth_fit_ok", out3["telemetry"])
+
+        # E/F. Low-texture blank wall -> tracking failure & recovery reseeding after 5 skips
+        blank = np.full((240, 320, 3), 128, dtype=np.uint8)
+        for _ in range(5):
+            self.assertIsNone(sess.process(blank, with_points=False))
+        self.assertEqual(sess.last_telemetry["status_reason"], "reseeded_after_loss")
+
+        # I/J/K. Consistent vs inconsistent multi-view wall observations + valid single-view preservation
+        wx, wy = np.meshgrid(np.linspace(-0.5, 0.5, 10), np.linspace(0.0, 1.0, 10))
+        wall = np.column_stack([wx.ravel(), wy.ravel(), np.full(100, -2.0)])
+        sx, sy = np.meshgrid(np.linspace(-0.3, 0.3, 21), np.linspace(0.0, 0.6, 21))
+        single_wall = np.column_stack([np.full(sx.size, 1.5), sy.ravel(), sx.ravel()])
+        # 3 consistent views of `wall` + 1 bad drifted point inside a 3-view voxel + 1 valid single-view wall
+        obs = [
+            {"frame_id": 1, "points": wall, "tracking_confidence": 0.9},
+            {"frame_id": 2, "points": wall + np.array([0.0, 0.0, 0.005]), "tracking_confidence": 0.9},
+            {"frame_id": 3, "points": np.vstack([wall, [[0.0, 0.5, -2.06]]]), "tracking_confidence": 0.9},
+            {"frame_id": 4, "points": single_wall, "tracking_confidence": 0.7},
+        ]
+        Pm, _, fstats = slam_core.fuse_observations(obs, voxel_size=0.04, min_multiview_voxels=50)
+        self.assertIn("mean_voxel_spread_m", fstats)
+        self.assertIn("inconsistent_points_filtered", fstats)
+        # Valid single-view wall at x=1.5 must be preserved (either via >=3 neighbor support or fallback)
+        self.assertTrue(np.any(Pm[:, 0] > 1.2))
+
+
 if __name__ == "__main__":
     unittest.main()

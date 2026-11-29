@@ -63,6 +63,17 @@ def _fit_affine(d: np.ndarray, w: np.ndarray):
     return float(sol[0]), float(sol[1])
 
 
+def _fit_affine_with_residual(d: np.ndarray, w: np.ndarray):
+    """Robust fit of w = a*d + b. Returns (a, b, rms_err, med_err) or None."""
+    ab = _fit_affine(d, w)
+    if ab is None:
+        return None
+    err = np.abs(d * ab[0] + ab[1] - w)
+    rms_err = float(np.sqrt(np.mean(err ** 2)))
+    med_err = float(np.median(err))
+    return ab[0], ab[1], rms_err, med_err
+
+
 class SlamSession:
     def __init__(
         self,
@@ -326,18 +337,25 @@ class SlamSession:
         z1 = X1[:, 2]
         good = z1 > 0.3
         d1 = self._sample(disp, pi1)
-        ab = _fit_affine(d1[good].astype(np.float64), 1.0 / z1[good]) if good.sum() >= 15 else None
-        if ab is None:
-            ab = self.ab
-        elif self.ab is not None and self.ab[0] > 1e-5:
+        fit_res = _fit_affine_with_residual(d1[good].astype(np.float64), 1.0 / z1[good]) if good.sum() >= 15 else None
+        depth_fit_ok = fit_res is not None
+        depth_fit_rms = round(fit_res[2], 4) if fit_res is not None else None
+        depth_fit_med = round(fit_res[3], 4) if fit_res is not None else None
+        ab = (fit_res[0], fit_res[1]) if fit_res is not None else self.ab
+        if fit_res is not None and self.ab is not None and self.ab[0] > 1e-5:
             # Clamp single-frame scale jump to prevent MiDaS depth "breathing" / scale explosion
             ratio = ab[0] / self.ab[0]
             if ratio < 0.5 or ratio > 2.0:
                 ab = self.ab
+                depth_fit_ok = False
 
         inlier_ratio = inlier_count / max(1, tracked_count)
         rot_penalty = max(0.0, 1.0 - (rot_deg / 35.0) * 0.4)
         conf = round(float(np.clip((0.5 * min(1.0, inlier_count / 80.0) + 0.5 * inlier_ratio) * rot_penalty, 0.0, 1.0)), 3)
+        pose_conf = round(float(conf * (0.45 if is_pure_rotation else 1.0) * (0.75 if e_inliers < 22 else 1.0)), 3)
+        par_factor = min(1.0, parallax / 4.0) if not is_pure_rotation else min(0.35, parallax / 8.0)
+        fit_factor = max(0.25, 1.0 - (depth_fit_rms or 0.15) * 2.0) if depth_fit_ok else 0.35
+        depth_ev_conf = round(float(np.clip(0.65 * par_factor + 0.35 * fit_factor, 0.0, 1.0)), 3)
         if conf < 0.25:
             self.last_telemetry = {
                 "detected_features": detected_count,
@@ -368,6 +386,11 @@ class SlamSession:
             "rot_deg": round(rot_deg, 2),
             "is_pure_rotation": is_pure_rotation,
             "tracking_confidence": conf,
+            "pose_confidence": pose_conf,
+            "depth_evidence_confidence": depth_ev_conf,
+            "depth_fit_ok": depth_fit_ok,
+            "depth_fit_rms": depth_fit_rms,
+            "depth_fit_median_err": depth_fit_med,
             "status_reason": status_reason,
         }
         return R, t, ab, parallax
@@ -820,18 +843,50 @@ def fuse_observations(
     uniq_vf = np.unique(vf_pairs, axis=0)
     frame_support = np.bincount(uniq_vf[:, 0], minlength=nv)
 
-    # Confidence-weighted centroids
+    # Confidence-weighted centroids + multi-view spatial disagreement filtering
     w_sum = np.bincount(inv, weights=W, minlength=nv)
     w_safe = np.maximum(1e-9, w_sum)[:, None]
     Pm = np.stack([np.bincount(inv, weights=P[:, k] * W, minlength=nv) for k in range(3)], axis=1) / w_safe
     Cm = np.stack([np.bincount(inv, weights=C[:, k] * W, minlength=nv) for k in range(3)], axis=1) / w_safe
 
+    # Measure per-point spread around voxel centroid; filter extreme inconsistent points in >=3-view voxels
+    pt_dist = np.linalg.norm(P - Pm[inv], axis=1)
+    mv3 = frame_support[inv] >= 3
+    inconsistent_mask = mv3 & (pt_dist > 1.8 * vs)
+    inconsistent_points_filtered = int(inconsistent_mask.sum())
+    if inconsistent_points_filtered > 0 and inconsistent_points_filtered < int(0.5 * len(P)):
+        W_clean = np.where(inconsistent_mask, 0.0, W)
+        wc_sum = np.bincount(inv, weights=W_clean, minlength=nv)
+        valid_c = wc_sum > 1e-9
+        Pm[valid_c] = (
+            np.stack([np.bincount(inv, weights=P[:, k] * W_clean, minlength=nv) for k in range(3)], axis=1)[valid_c]
+            / wc_sum[valid_c, None]
+        )
+        Cm[valid_c] = (
+            np.stack([np.bincount(inv, weights=C[:, k] * W_clean, minlength=nv) for k in range(3)], axis=1)[valid_c]
+            / wc_sum[valid_c, None]
+        )
+    mv_pts = pt_dist[frame_support[inv] >= 2]
+    mean_voxel_spread_m = round(float(np.mean(mv_pts)), 4) if len(mv_pts) > 0 else 0.0
+
     mv_mask = frame_support >= 2
     mv_count = int(mv_mask.sum())
     sv_count = int(nv - mv_count)
     filter_applied = mv_count >= int(min_multiview_voxels)
+    key_set = set(map(tuple, uniq_keys.tolist()))
+    neighbor_counts = np.zeros(nv, dtype=np.int32)
+    for vi, (kx, ky, kz) in enumerate(uniq_keys.tolist()):
+        nb_c = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if (dx or dy or dz) and (kx + dx, ky + dy, kz + dz) in key_set:
+                        nb_c += 1
+        neighbor_counts[vi] = nb_c
+
     if filter_applied:
-        Pm, Cm, support_sel = Pm[mv_mask], Cm[mv_mask], frame_support[mv_mask]
+        keep_mask = mv_mask | (neighbor_counts >= 3)
+        Pm, Cm, support_sel = Pm[keep_mask], Cm[keep_mask], frame_support[keep_mask]
     else:
         support_sel = frame_support
 
@@ -847,6 +902,8 @@ def fuse_observations(
         "single_view_voxel_count": sv_count,
         "multiview_ratio": round(mv_count / max(1, nv), 3),
         "multiview_filter_applied": bool(filter_applied),
+        "mean_voxel_spread_m": mean_voxel_spread_m,
+        "inconsistent_points_filtered": inconsistent_points_filtered,
     }
 
 
@@ -1302,6 +1359,7 @@ def process_scan(S, payload: dict) -> dict:
     )
     observations = []
     frame_confs = []
+    frame_diagnostics = []
     raw_dets = []
     yolo_stride = max(1, n_in // 12)
     last_kf_pos = None
@@ -1311,6 +1369,7 @@ def process_scan(S, payload: dict) -> dict:
     for idx, f in enumerate(raw):
         bgr = S.decode_base64_image(f.get("image_base64", ""))
         if bgr is None:
+            frame_diagnostics.append({"frame_id": int(idx), "accepted_observation": False, "rejection_reason": "decode_failed"})
             continue
         out = sess.process(bgr, with_points=True)
         S.update_progress(
@@ -1320,25 +1379,84 @@ def process_scan(S, payload: dict) -> dict:
             idx + 1, n_in, sum(len(o["points"]) for o in observations),
         )
         if out is None:
+            tel = dict(sess.last_telemetry)
+            frame_diagnostics.append({
+                "frame_id": int(idx),
+                "detected_features": tel.get("detected_features", 0),
+                "tracked_features": tel.get("tracked_features", 0),
+                "e_inliers": tel.get("e_inliers", 0),
+                "h_inliers": tel.get("h_inliers", 0),
+                "tracking_confidence": tel.get("tracking_confidence", 0.0),
+                "pose_confidence": 0.0,
+                "depth_evidence_confidence": 0.0,
+                "rot_deg": tel.get("rot_deg", 0.0),
+                "translation_m": tel.get("translation_m", 0.0),
+                "parallax_px": tel.get("parallax_px", 0.0),
+                "is_pure_rotation": bool(tel.get("is_pure_rotation", False)),
+                "depth_fit_ok": False,
+                "depth_fit_rms": None,
+                "accepted_observation": False,
+                "rejection_reason": tel.get("status_reason", "tracking_failed"),
+            })
             continue
 
-        # Keyframe selection: fuse if first frame, moved >= 0.02m, rotated >= 1.5 deg, or >= 3 frames elapsed
-        conf = float(out["telemetry"].get("tracking_confidence", 1.0))
+        tel = out["telemetry"]
+        conf = float(tel.get("tracking_confidence", 1.0))
+        p_conf = float(tel.get("pose_confidence", conf))
+        d_conf = float(tel.get("depth_evidence_confidence", 1.0 if idx == 0 else 0.5))
+        is_pure_rot = bool(tel.get("is_pure_rotation", False))
+        trans_m = float(tel.get("translation_m", 0.0))
         frame_confs.append(conf)
         pos_now = out["pos"]
         yaw_now = out["yaw"]
+
+        moved_enough = last_kf_pos is None or float(np.linalg.norm(pos_now - last_kf_pos)) >= 0.02
+        rotated_enough = last_kf_yaw is None or abs(yaw_now - last_kf_yaw) >= math.radians(4.0 if is_pure_rot else 1.5)
         is_kf = (
             last_kf_pos is None
-            or (idx % 3 == 0)
-            or float(np.linalg.norm(pos_now - last_kf_pos)) >= 0.02
-            or abs(yaw_now - last_kf_yaw) >= math.radians(1.5)
+            or moved_enough
+            or rotated_enough
+            or (not is_pure_rot and idx % 3 == 0)
         )
-        if is_kf and conf >= 0.30 and len(out["points"]) > 0:
+        accepted = bool(is_kf and conf >= 0.30 and len(out["points"]) > 0)
+        rej_reason = None
+        if not accepted:
+            if conf < 0.30:
+                rej_reason = "low_tracking_confidence"
+            elif len(out["points"]) == 0:
+                rej_reason = "no_valid_points"
+            elif is_pure_rot and not rotated_enough:
+                rej_reason = "redundant_pure_rotation"
+            else:
+                rej_reason = "non_keyframe"
+
+        frame_diagnostics.append({
+            "frame_id": int(idx),
+            "detected_features": tel.get("detected_features", 0),
+            "tracked_features": tel.get("tracked_features", 0),
+            "e_inliers": tel.get("e_inliers", 0),
+            "h_inliers": tel.get("h_inliers", 0),
+            "tracking_confidence": conf,
+            "pose_confidence": p_conf,
+            "depth_evidence_confidence": d_conf,
+            "rot_deg": tel.get("rot_deg", 0.0),
+            "translation_m": trans_m,
+            "parallax_px": tel.get("parallax_px", 0.0),
+            "is_pure_rotation": is_pure_rot,
+            "depth_fit_ok": tel.get("depth_fit_ok", idx == 0),
+            "depth_fit_rms": tel.get("depth_fit_rms"),
+            "accepted_observation": accepted,
+            "rejection_reason": rej_reason,
+        })
+
+        if accepted:
+            # Down-weight pure-rotation observations relative to parallax-backed frames
+            obs_weight = round(max(0.15, p_conf * (0.45 if is_pure_rot else (0.5 + 0.5 * d_conf))), 3)
             observations.append({
                 "frame_id": int(idx),
                 "points": out["points"],
                 "colors": out["colors"],
-                "tracking_confidence": conf,
+                "tracking_confidence": obs_weight,
             })
             last_kf_pos = pos_now.copy()
             last_kf_yaw = yaw_now
@@ -1459,6 +1577,27 @@ def process_scan(S, payload: dict) -> dict:
     S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
     surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
     pose_consistency = analyze_pose_consistency(sess.trajectory, frame_confs)
+    pure_rot_cnt = sum(1 for fd in frame_diagnostics if fd.get("is_pure_rotation"))
+    low_par_cnt = sum(1 for fd in frame_diagnostics if fd.get("parallax_px", 0.0) < 1.2 and fd.get("frame_id", 0) > 0)
+    rms_vals = [fd["depth_fit_rms"] for fd in frame_diagnostics if fd.get("depth_fit_rms") is not None]
+    tracked_fds = [fd for fd in frame_diagnostics if fd.get("rejection_reason") != "tracking_failed" and fd.get("rejection_reason") != "decode_failed"]
+    slam_reliability = {
+        "initialized_frames": 1 if sess.n >= 1 else 0,
+        "tracked_frames": len(tracked_fds),
+        "accepted_observations": keyframe_fused_count,
+        "rejected_observations": len(frame_diagnostics) - keyframe_fused_count,
+        "pure_rotation_frames": pure_rot_cnt,
+        "insufficient_parallax_frames": low_par_cnt,
+        "mean_tracking_confidence": round(float(np.mean([fd["tracking_confidence"] for fd in tracked_fds])), 3) if tracked_fds else 0.0,
+        "mean_pose_confidence": round(float(np.mean([fd["pose_confidence"] for fd in tracked_fds])), 3) if tracked_fds else 0.0,
+        "mean_depth_evidence_confidence": round(float(np.mean([fd["depth_evidence_confidence"] for fd in tracked_fds])), 3) if tracked_fds else 0.0,
+        "median_depth_fit_rms": round(float(np.median(rms_vals)), 4) if rms_vals else None,
+        "mean_depth_fit_rms": round(float(np.mean(rms_vals)), 4) if rms_vals else None,
+    }
+    if pure_rot_cnt > 0.6 * max(1, len(tracked_fds)):
+        quality_warnings.append(f"High pure-rotation ratio ({pure_rot_cnt}/{len(tracked_fds)} frames); walk laterally for stronger depth parallax.")
+    if pose_consistency.get("drift_warning"):
+        quality_warnings.append("Accumulated pose drift detected between revisited viewpoints.")
 
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
@@ -1519,6 +1658,8 @@ def process_scan(S, payload: dict) -> dict:
             "observed_coverage": "unknown",
             "fusion_stats": fusion_stats,
             "pose_consistency": pose_consistency,
+            "slam_reliability": slam_reliability,
+            "frame_diagnostics": frame_diagnostics,
             "warnings": quality_warnings,
         },
         "gaussian_splats": {
