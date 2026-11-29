@@ -294,6 +294,82 @@ class TestSlamPipeline(unittest.TestCase):
         self.assertTrue(pc["loop_closure_candidate"])
         self.assertIsNotNone(pc["endpoint_drift_m"])
 
+    def test_phase26_camera_config_and_honest_quality_metrics(self):
+        class MockS:
+            YOLO_MODEL = None
+
+            @staticmethod
+            def decode_base64_image(b64):
+                return server.decode_base64_image(b64)
+
+            @staticmethod
+            def compute_raw_midas_inverse_depth(bgr, grid_w=128, grid_h=96):
+                grad = np.linspace(0.2, 0.85, grid_w, dtype=np.float32)
+                return np.tile(grad, (grid_h, 1))
+
+            @staticmethod
+            def detect_objects(bgr):
+                return []
+
+            @staticmethod
+            def update_progress(*args, **kwargs):
+                pass
+
+        # init_pitch_deg validation
+        with self.assertRaises(ValueError):
+            slam_core.SlamSession(MockS, init_pitch_deg=95.0)
+
+        sess = slam_core.SlamSession(MockS, hfov_deg=72.0, cam_height_m=1.55, init_pitch_deg=8.0, z_far=4.0)
+        self.assertEqual(sess.init_pitch_deg, 8.0)
+
+        # Synthetic textured frames for process_scan
+        rng = np.random.default_rng(11)
+        frames = []
+        for idx in range(6):
+            img = np.zeros((240, 320, 3), dtype=np.uint8)
+            for y in range(0, 240, 24):
+                for x in range(0, 320, 24):
+                    if ((x // 24) + (y // 24)) % 2 == 0:
+                        img[y:y+24, x:x+24] = 190
+            img = np.clip(img.astype(np.int16) + rng.integers(-20, 20, img.shape), 0, 255).astype(np.uint8)
+            cv2.rectangle(img, (30 + idx * 12, 40), (90 + idx * 12, 160), (200, 180, 140), -1)
+            ok, buf = cv2.imencode(".jpg", img)
+            self.assertTrue(ok)
+            import base64
+            b64 = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+            frames.append({
+                "id": idx,
+                "image_base64": b64,
+                "yaw_deg": float(idx * 15.0),
+                "pitch_deg": 0.0,
+                "pos_x": float(idx * 0.35),
+                "pos_z": float(idx * 0.4),
+            })
+
+        sg = slam_core.process_scan(
+            MockS,
+            {
+                "frames": frames,
+                "hfov_deg": 72.0,
+                "cam_height_m": 1.55,
+                "init_pitch_deg": 8.0,
+                "range_m": 4.0,
+                "measure_angles_from_optical_flow": False,
+            },
+        )
+        self.assertIn("camera_config", sg)
+        self.assertEqual(sg["camera_config"]["hfov_deg"], 72.0)
+        self.assertEqual(sg["camera_config"]["cam_height_m"], 1.55)
+        self.assertEqual(sg["camera_config"]["init_pitch_deg"], 8.0)
+        self.assertEqual(sg["camera_config"]["range_m"], 4.0)
+
+        q = sg["quality"]
+        self.assertIsNone(q["coverage_estimate"])
+        self.assertIsNone(q["scale_confidence"])
+        self.assertEqual(q["scale_note"], "relative_assumed")
+        self.assertIn("spatial_bin_density_pct", q)
+        self.assertGreaterEqual(sg["room_dimensions"]["angular_coverage_deg"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

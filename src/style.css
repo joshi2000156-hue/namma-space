@@ -1424,3 +1424,144 @@ kbd {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* --- Phase 2.6: Reconstruction Studio & Quality Report --- */
+.recon-settings-details {
+  margin-top: 12px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-glass);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.recon-settings-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+  user-select: none;
+}
+.recon-settings-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.recon-settings-profile-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.recon-settings-profile-row select {
+  background: rgba(15, 23, 42, 0.9);
+  color: var(--text-main);
+  border: 1px solid var(--border-glass);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.recon-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.recon-cfg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.recon-cfg-field input {
+  background: rgba(15, 23, 42, 0.9);
+  color: var(--text-main);
+  border: 1px solid var(--border-glass);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.recon-settings-error {
+  color: #fca5a5;
+  background: rgba(127, 29, 29, 0.4);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.recon-capture-diag {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border-glass);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.recon-capture-diag ul {
+  margin: 6px 0 0 16px;
+  padding: 0;
+  color: #fde68a;
+}
+.recon-report-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.recon-report-section {
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-glass);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.recon-report-section h4 {
+  margin: 0 0 8px 0;
+  font-size: 13px;
+  color: #38bdf8;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.recon-report-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.recon-report-grid > div {
+  background: rgba(7, 11, 20, 0.6);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.recon-report-grid span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.recon-report-grid strong {
+  font-size: 13px;
+  color: var(--text-main);
+}
+.recon-report-wide {
+  grid-column: 1 / -1;
+}
+.recon-scale-note {
+  margin: 8px 0 0 0;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.recon-report-warnings {
+  margin: 0 0 0 18px;
+  padding: 0;
+  color: #fde68a;
+  font-size: 12px;
+}
+.recon-report-ok {
+  margin: 0;
+  font-size: 12px;
+  color: #86efac;
+}

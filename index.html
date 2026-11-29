@@ -89,6 +89,7 @@
     <button type="button" id="btn-cam-reset" class="tb-btn" title="Reset Camera">Reset</button>
     <span class="tb-sep"></span>
     <button type="button" id="btn-open-map-editor" class="tb-btn" title="Open 2D Top-Down Spatial Map Editor">2D Editor</button>
+    <button type="button" id="btn-open-recon-report" class="tb-btn" title="View Reconstruction Quality Report">Report</button>
   </div>
 
   <!-- Left Sidebar: POIs & Active Navigation Status -->
@@ -305,6 +306,39 @@
         </div>
       </label>
 
+      <details id="recon-settings-details" class="recon-settings-details">
+        <summary>⚙️ Advanced Scan Settings (Camera &amp; Depth Assumptions)</summary>
+        <div class="recon-settings-body">
+          <div class="recon-settings-profile-row">
+            <label for="cfg-profile">Camera Profile</label>
+            <select id="cfg-profile">
+              <option value="default_smartphone">Default Smartphone (62° HFOV, 1.40m)</option>
+              <option value="custom">Custom Camera Setup</option>
+            </select>
+            <button type="button" id="btn-reset-scan-settings" class="btn btn-ghost btn-xs">Reset Defaults</button>
+          </div>
+          <div class="recon-settings-grid">
+            <label class="recon-cfg-field">
+              <span>Horizontal FOV (°) <small title="Phone main camera is typically 58°–70°; ultrawide is 90°–105°">ⓘ</small></span>
+              <input type="number" id="cfg-hfov" min="35" max="110" step="1" value="62" />
+            </label>
+            <label class="recon-cfg-field">
+              <span>Camera Height (m) <small title="Height of lens above floor during walkthrough">ⓘ</small></span>
+              <input type="number" id="cfg-cam-height" min="0.5" max="2.5" step="0.05" value="1.40" />
+            </label>
+            <label class="recon-cfg-field">
+              <span>Initial Pitch (°) <small title="Downward tilt angle in degrees (positive = tilted slightly down)">ⓘ</small></span>
+              <input type="number" id="cfg-init-pitch" min="-45" max="45" step="1" value="14" />
+            </label>
+            <label class="recon-cfg-field">
+              <span>Depth Range (m) <small title="Max indoor depth scale used for relative monocular projection">ⓘ</small></span>
+              <input type="number" id="cfg-range-m" min="1.5" max="8.0" step="0.1" value="3.2" />
+            </label>
+          </div>
+          <div id="recon-settings-error" class="recon-settings-error hidden" role="alert"></div>
+        </div>
+      </details>
+
       <!-- Live Reconstruction Progress Panel -->
       <div id="video-recon-progress-box" class="recon-progress-box hidden">
         <div class="recon-preview-row">
@@ -319,6 +353,7 @@
             </div>
           </div>
         </div>
+        <div id="recon-capture-diag" class="recon-capture-diag hidden"></div>
       </div>
 
       <div class="modal-actions">
@@ -326,6 +361,22 @@
         <button type="button" id="btn-open-load-glb" class="btn btn-secondary">📂 Load .GLB/.PLY</button>
         <button type="button" id="btn-restore-default-from-vid" class="btn btn-ghost">Restore Demo Floor</button>
         <button type="button" id="btn-close-video-recon" class="btn btn-secondary">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Reconstruction Quality Report -->
+  <dialog id="recon-report-dialog" closedby="any" aria-labelledby="recon-report-title" class="modal-dialog modal-wide">
+    <div class="modal-body">
+      <div class="me-header">
+        <div>
+          <h2 id="recon-report-title">📊 Reconstruction Quality Report</h2>
+          <p class="modal-desc">Capture diagnostics, camera tracking telemetry, and geometry metrics for the active scan.</p>
+        </div>
+        <button type="button" id="btn-close-recon-report" class="btn btn-secondary btn-xs">Done</button>
+      </div>
+      <div id="recon-report-body" class="recon-report-body">
+        <p class="recon-report-ok">No video or sample reconstruction report is loaded yet.</p>
       </div>
     </div>
   </dialog>

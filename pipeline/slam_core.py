@@ -82,6 +82,8 @@ class SlamSession:
             raise ValueError(f"Invalid cam_height_m={cam_height_m}; expected [0.2, 3.5]")
         if not (1.5 <= float(z_far) <= 12.0):
             raise ValueError(f"Invalid z_far={z_far}; expected [1.5, 12.0]")
+        if not (-60.0 <= float(init_pitch_deg) <= 60.0):
+            raise ValueError(f"Invalid init_pitch_deg={init_pitch_deg}; expected [-60, 60]")
 
         self.S = S  # server module (owns the MiDaS / YOLO models)
         self.gw = int(gw)
@@ -131,6 +133,7 @@ class SlamSession:
         self.consecutive_skips = 0
         self.dist = 0.0
         self.trajectory = []
+        self.yaw_history = []
         self.last_telemetry = {}
 
     # ------------------------------------------------------------------ geometry helpers
@@ -427,6 +430,7 @@ class SlamSession:
         fv = np.array([fwd[0], -fwd[1], -fwd[2]])
         yaw = math.atan2(-fv[0], -fv[2])
         pitch = math.asin(float(np.clip(fv[1], -1, 1)))
+        self.yaw_history.append(yaw)
         self.trajectory.append([round(float(pos_v[0]), 3), round(float(pos_v[1]), 3), round(float(pos_v[2]), 3)])
 
         out = {
@@ -1236,27 +1240,30 @@ def process_scan(S, payload: dict) -> dict:
     width_m = round(max(0.01, max_x - min_x), 2)
     depth_m = round(max(0.01, max_z - min_z), 2)
 
-    # C-08 fix: compute realistic coverage metrics instead of hardcoding 100%
-    # Angular coverage: spread of yaw angles across the trajectory
-    if len(sess.trajectory) >= 2:
-        yaws = []
-        for i in range(1, len(sess.trajectory)):
-            p0 = sess.trajectory[i - 1]
-            p1 = sess.trajectory[i]
-            dy = p1[0] - p0[0]
-            dz = p1[2] - p0[2]
-            if abs(dy) > 0.01 or abs(dz) > 0.01:
-                yaws.append(math.atan2(dy, dz))
-        angular_coverage_deg = round(min(360.0, math.degrees(max(yaws) - min(yaws))) if yaws else 0.0, 1)
+    # Angular coverage from actual camera yaw spread (not noisy step vectors)
+    if len(sess.yaw_history) >= 2:
+        unwrapped_yaws = np.unwrap(np.asarray(sess.yaw_history, dtype=np.float64))
+        angular_coverage_deg = round(min(360.0, math.degrees(float(unwrapped_yaws.max() - unwrapped_yaws.min()))), 1)
     else:
         angular_coverage_deg = 0.0
 
-    # Scale confidence: fraction of frames that successfully estimated translation
-    scale_confidence = round(max(0.0, min(1.0, (sess.n - sess.skipped) / max(1, sess.n))), 3)
-    # Spatial coverage estimate: point cloud bounding area vs estimated room area
-    pc_area = width_m * depth_m
-    traj_area = max(0.1, (max_x - min_x) * (max_z - min_z)) if n_pts > 0 else 0.1
-    coverage_estimate = round(min(100.0, 100.0 * traj_area / max(1.0, pc_area)), 1)
+    # Honest tracking rate vs relative scale (never equate tracking rate with metric-scale accuracy)
+    total_attempted = max(1, sess.n + sess.skipped)
+    tracking_success_rate = round(max(0.0, min(1.0, sess.n / total_attempted)), 3)
+
+    # Spatial occupancy bin density (0.5m x 0.5m XZ bins inside observed bounding box)
+    if n_pts > 0:
+        bx = np.floor(Pm[:, 0] / 0.5).astype(np.int64)
+        bz = np.floor(Pm[:, 2] / 0.5).astype(np.int64)
+        occupied_bins = int(len(np.unique(np.column_stack([bx, bz]), axis=0)))
+        nx_bins = max(1, int(math.ceil(width_m / 0.5)))
+        nz_bins = max(1, int(math.ceil(depth_m / 0.5)))
+        total_bbox_bins = nx_bins * nz_bins
+        spatial_bin_density_pct = round(min(100.0, 100.0 * occupied_bins / total_bbox_bins), 1)
+    else:
+        occupied_bins = 0
+        total_bbox_bins = 0
+        spatial_bin_density_pct = 0.0
 
     # Cluster detections: need >=2 sightings of the same object, positions averaged
     clusters = []
@@ -1325,15 +1332,27 @@ def process_scan(S, payload: dict) -> dict:
             "detected_space_type": "slam_map",
             "width_m": width_m, "depth_m": depth_m, "height_m": height_m,
             "floor_area_m2": round(width_m * depth_m, 1),
+            "is_estimate": True,
+            "scale_note": "relative_assumed",
             "min_x": min_x, "max_x": max_x, "min_z": min_z, "max_z": max_z,
             "angular_coverage_deg": angular_coverage_deg,
-            "coverage_percent": coverage_estimate,
+            "coverage_percent": None,
+        },
+        "camera_config": {
+            "hfov_deg": sess.hfov_deg,
+            "cam_height_m": sess.cam_height_m,
+            "init_pitch_deg": sess.init_pitch_deg,
+            "range_m": sess.z_far,
         },
         "quality": {
-            "tracking_success_rate": scale_confidence,
+            "tracking_success_rate": tracking_success_rate,
             "tracking_skipped_frames": sess.skipped,
-            "coverage_estimate": coverage_estimate,
-            "scale_confidence": scale_confidence,
+            "coverage_estimate": None,
+            "spatial_bin_density_pct": spatial_bin_density_pct,
+            "occupied_spatial_bins": occupied_bins,
+            "total_bbox_bins": total_bbox_bins,
+            "scale_confidence": None,
+            "scale_note": "relative_assumed",
             "depth_confidence": "relative_assumed",  # C-09: MiDaS depth is relative, not independently metric
             "regularization_confidence": regularization_confidence,
             "surface_confidence": surface_mesh["quality"]["confidence"],

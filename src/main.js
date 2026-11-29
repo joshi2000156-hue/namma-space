@@ -27,6 +27,16 @@ import { buildFinalized3DScene, disposeSceneGroup, setSceneLayerVisibility } fro
 import { validateSceneGraph, isSceneUsable } from './types/sceneSchema.js';
 import { MapEditor2D } from './mapEditor.js';
 import { LocalisationManager } from './localisation.js';
+import {
+  DEFAULT_SCAN_SETTINGS,
+  validateScanSettings,
+  loadScanSettings,
+  saveScanSettings,
+  analyzeFrameCaptureDiagnostics,
+  summarizeCaptureDiagnostics,
+  buildReconstructionReportData,
+  formatReconstructionReportHtml
+} from './captureStudio.js';
 
 // --- Configurable API base URL (set VITE_API_BASE_URL env var for production backend) ---
 const API_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
@@ -556,6 +566,98 @@ const reconPreviewImg = document.getElementById('recon-frame-preview');
 const reconStageText = document.getElementById('recon-stage-text');
 const reconProgressFill = document.getElementById('recon-progress-fill');
 const reconMetricsSummary = document.getElementById('recon-metrics-summary');
+const reconCaptureDiagEl = document.getElementById('recon-capture-diag');
+
+const reconSettingsDetails = document.getElementById('recon-settings-details');
+const cfgProfileEl = document.getElementById('cfg-profile');
+const cfgHfovEl = document.getElementById('cfg-hfov');
+const cfgCamHeightEl = document.getElementById('cfg-cam-height');
+const cfgInitPitchEl = document.getElementById('cfg-init-pitch');
+const cfgRangeMEl = document.getElementById('cfg-range-m');
+const btnResetScanSettings = document.getElementById('btn-reset-scan-settings');
+const reconSettingsErrorEl = document.getElementById('recon-settings-error');
+
+const reconReportDialog = document.getElementById('recon-report-dialog');
+const reconReportBody = document.getElementById('recon-report-body');
+const btnOpenReconReport = document.getElementById('btn-open-recon-report');
+const btnCloseReconReport = document.getElementById('btn-close-recon-report');
+
+let lastReconReportData = null;
+
+function applyScanSettingsToInputs(settings) {
+  if (!cfgHfovEl) return;
+  cfgProfileEl.value = settings.profile || DEFAULT_SCAN_SETTINGS.profile;
+  cfgHfovEl.value = settings.hfov_deg;
+  cfgCamHeightEl.value = settings.cam_height_m;
+  cfgInitPitchEl.value = settings.init_pitch_deg;
+  cfgRangeMEl.value = settings.range_m;
+}
+
+function readScanSettingsFromInputs() {
+  return {
+    profile: cfgProfileEl?.value || DEFAULT_SCAN_SETTINGS.profile,
+    hfov_deg: Number(cfgHfovEl?.value),
+    cam_height_m: Number(cfgCamHeightEl?.value),
+    init_pitch_deg: Number(cfgInitPitchEl?.value),
+    range_m: Number(cfgRangeMEl?.value)
+  };
+}
+
+function validateAndPersistScanSettings() {
+  const check = validateScanSettings(readScanSettingsFromInputs());
+  if (!reconSettingsErrorEl) return check;
+  if (!check.valid) {
+    reconSettingsErrorEl.textContent = check.errors[0];
+    reconSettingsErrorEl.classList.remove('hidden');
+  } else {
+    reconSettingsErrorEl.textContent = '';
+    reconSettingsErrorEl.classList.add('hidden');
+    saveScanSettings(check.normalized);
+  }
+  return check;
+}
+
+applyScanSettingsToInputs(loadScanSettings());
+
+cfgProfileEl?.addEventListener('change', () => {
+  if (cfgProfileEl.value === 'default_smartphone') {
+    applyScanSettingsToInputs(DEFAULT_SCAN_SETTINGS);
+  }
+  validateAndPersistScanSettings();
+});
+
+[cfgHfovEl, cfgCamHeightEl, cfgInitPitchEl, cfgRangeMEl].forEach((el) => {
+  el?.addEventListener('input', () => {
+    if (cfgProfileEl) cfgProfileEl.value = 'custom';
+    validateAndPersistScanSettings();
+  });
+});
+
+btnResetScanSettings?.addEventListener('click', () => {
+  applyScanSettingsToInputs(DEFAULT_SCAN_SETTINGS);
+  validateAndPersistScanSettings();
+});
+
+function updateReconstructionReport(sceneGraph, captureSummary = null, openModal = false) {
+  lastReconReportData = buildReconstructionReportData(sceneGraph, captureSummary);
+  if (reconReportBody) {
+    reconReportBody.innerHTML = formatReconstructionReportHtml(lastReconReportData);
+  }
+  if (openModal && reconReportDialog && !reconReportDialog.open) {
+    reconReportDialog.showModal();
+  }
+}
+
+btnOpenReconReport?.addEventListener('click', () => {
+  if (reconReportBody && lastReconReportData) {
+    reconReportBody.innerHTML = formatReconstructionReportHtml(lastReconReportData);
+  }
+  reconReportDialog?.showModal();
+});
+
+btnCloseReconReport?.addEventListener('click', () => {
+  reconReportDialog?.close();
+});
 
 document.getElementById('btn-video-to-3d').addEventListener('click', () => {
   videoReconDialog.showModal();
@@ -586,6 +688,7 @@ document.getElementById('btn-load-sample-test-scan')?.addEventListener('click', 
 
     videoReconDialog.close();
     await applyAiReconstructedSceneGraph(sceneGraph, /* isSample */ true);
+    updateReconstructionReport(sceneGraph, null, false);
     showToast('✅ Sample reconstruction loaded! This is a pre-built example scene.');
   } catch (err) {
     showToast(`❌ Could not load sample scene: ${err.message}`);
@@ -597,7 +700,20 @@ videoFileInput.addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
 
+  const cfgCheck = validateAndPersistScanSettings();
+  if (!cfgCheck.valid) {
+    if (reconSettingsDetails) reconSettingsDetails.open = true;
+    showToast(`❌ Invalid scan settings: ${cfgCheck.errors[0]}`);
+    e.target.value = '';
+    return;
+  }
+  const scanConfig = cfgCheck.normalized;
+
   reconProgressBox.classList.remove('hidden');
+  if (reconCaptureDiagEl) {
+    reconCaptureDiagEl.classList.add('hidden');
+    reconCaptureDiagEl.innerHTML = '';
+  }
   reconProgressFill.style.width = '5%';
   reconStageText.textContent = 'Preparing your video…';
 
@@ -628,6 +744,8 @@ videoFileInput.addEventListener('change', async (e) => {
     const snapCtx = snapCanvas.getContext('2d');
 
     const frames = [];
+    const frameStats = [];
+    let prevLuma = null;
     for (let i = 0; i < numSamples; i++) {
       await new Promise((r) => {
         vid.onseeked = () => r();
@@ -635,6 +753,15 @@ videoFileInput.addEventListener('change', async (e) => {
       });
 
       snapCtx.drawImage(vid, 0, 0, snapW, snapH);
+      const imgData = snapCtx.getImageData(0, 0, snapW, snapH);
+      const diag = analyzeFrameCaptureDiagnostics(imgData.data, snapW, snapH, prevLuma);
+      prevLuma = diag.lumaArray;
+      frameStats.push({
+        sharpness: diag.sharpness,
+        brightness: diag.brightness,
+        contrast: diag.contrast,
+        frameDiff: diag.frameDiff
+      });
       const b64 = snapCanvas.toDataURL('image/jpeg', 0.80);
 
       frames.push({
@@ -646,7 +773,7 @@ videoFileInput.addEventListener('change', async (e) => {
         pos_z: 0.0,
         room_hint: 0,
         is_doorway: false,
-        sharpness: 135.0
+        sharpness: diag.sharpness
       });
 
       const pct = Math.round(5 + ((i + 1) / numSamples) * 20);
@@ -656,6 +783,22 @@ videoFileInput.addEventListener('change', async (e) => {
     }
 
     URL.revokeObjectURL(url);
+
+    const captureSummary = summarizeCaptureDiagnostics(frameStats, {
+      durationSec: vid.duration || duration,
+      width: vw,
+      height: vh
+    });
+    if (reconCaptureDiagEl) {
+      const warnList = captureSummary.warnings.length
+        ? `<ul>${captureSummary.warnings.map((w) => `<li>${w.message}</li>`).join('')}</ul>`
+        : '';
+      reconCaptureDiagEl.innerHTML =
+        `<div><strong>Capture:</strong> ${captureSummary.width}×${captureSummary.height} • ` +
+        `${captureSummary.durationSec}s • Sharpness ${captureSummary.meanSharpness} • ` +
+        `Brightness ${captureSummary.meanBrightness}/255</div>${warnList}`;
+      reconCaptureDiagEl.classList.remove('hidden');
+    }
 
     let pollInFlight = false;
     let pollFailures = 0;
@@ -697,7 +840,10 @@ videoFileInput.addEventListener('change', async (e) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           frames,
-          range_m: 3.2,
+          hfov_deg: scanConfig.hfov_deg,
+          cam_height_m: scanConfig.cam_height_m,
+          init_pitch_deg: scanConfig.init_pitch_deg,
+          range_m: scanConfig.range_m,
           measure_angles_from_optical_flow: true
         })
       });
@@ -743,7 +889,10 @@ videoFileInput.addEventListener('change', async (e) => {
       `Room: ${dims.width_m}m × ${dims.depth_m}m × ${dims.height_m}m`;
 
     await applyAiReconstructedSceneGraph(sceneGraph);
-    setTimeout(() => videoReconDialog.close(), 650);
+    setTimeout(() => {
+      videoReconDialog.close();
+      updateReconstructionReport(sceneGraph, captureSummary, true);
+    }, 650);
   } catch (err) {
     reconStageText.textContent = `❌ Error: ${err.message}`;
     showToast(`❌ Reconstruction error: ${err.message}`);
