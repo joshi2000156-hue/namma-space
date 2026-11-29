@@ -254,6 +254,109 @@ export function setSceneLayerVisibility(rootGroup, { mesh, pointCloud, trajector
 }
 
 /**
+ * Switches surface mesh inspection mode: 'solid' | 'wireframe' | 'normals'.
+ */
+export function setMeshInspectionMode(rootGroup, mode = 'solid') {
+  const meshGroup = rootGroup?.userData?.layers?.surfaceMeshGroup;
+  if (!meshGroup) return;
+  meshGroup.traverse((obj) => {
+    if (!obj.isMesh) return;
+    if (!obj.userData.solidMaterial) {
+      obj.userData.solidMaterial = obj.material;
+    }
+    if (mode === 'normals') {
+      if (!obj.userData.normalMaterial) {
+        obj.userData.normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+      }
+      obj.material = obj.userData.normalMaterial;
+    } else {
+      obj.material = obj.userData.solidMaterial;
+      obj.material.wireframe = mode === 'wireframe';
+      obj.material.needsUpdate = true;
+    }
+  });
+}
+
+/**
+ * Exports a reconstructed surface mesh object to ASCII PLY for external inspection.
+ */
+export function exportSurfaceMeshToPly(sm) {
+  const verts = sm?.vertices || sm?.positions || [];
+  const indices = sm?.indices || [];
+  const colors = sm?.colors || [];
+  const vCount = Math.floor(verts.length / 3);
+  const fCount = Math.floor(indices.length / 3);
+  const hasCol = colors.length === verts.length;
+
+  const lines = [
+    'ply',
+    'format ascii 1.0',
+    `element vertex ${vCount}`,
+    'property float x',
+    'property float y',
+    'property float z',
+    ...(hasCol ? ['property uchar red', 'property uchar green', 'property uchar blue'] : []),
+    `element face ${fCount}`,
+    'property list uchar int vertex_indices',
+    'end_header'
+  ];
+
+  for (let i = 0; i < vCount; i++) {
+    const x = Number(verts[i * 3]).toFixed(4);
+    const y = Number(verts[i * 3 + 1]).toFixed(4);
+    const z = Number(verts[i * 3 + 2]).toFixed(4);
+    if (hasCol) {
+      const r = Math.max(0, Math.min(255, Math.round(colors[i * 3] * 255)));
+      const g = Math.max(0, Math.min(255, Math.round(colors[i * 3 + 1] * 255)));
+      const b = Math.max(0, Math.min(255, Math.round(colors[i * 3 + 2] * 255)));
+      lines.push(`${x} ${y} ${z} ${r} ${g} ${b}`);
+    } else {
+      lines.push(`${x} ${y} ${z}`);
+    }
+  }
+  for (let i = 0; i < fCount; i++) {
+    lines.push(`3 ${indices[i * 3]} ${indices[i * 3 + 1]} ${indices[i * 3 + 2]}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Development-only geometry diagnostics snapshot for a reconstructed sceneGraph.
+ */
+export function computeGeometryDiagnostics(sceneGraph = {}) {
+  const meshes = Array.isArray(sceneGraph.surface_meshes) ? sceneGraph.surface_meshes : [];
+  const sm = meshes[0] || {};
+  const q = sceneGraph.quality || {};
+  const sq = q.surface_quality || sm.quality || {};
+  const fs = q.fusion_stats || {};
+  const dims = sceneGraph.room_dimensions || {};
+  return {
+    rawPointCount: fs.raw_point_count ?? null,
+    fusedPointCount: fs.fused_voxel_count ?? sceneGraph.gaussian_splat_count ?? null,
+    independentFrames: fs.independent_frame_count ?? null,
+    multiviewRatio: fs.multiview_ratio ?? null,
+    vertexCount: sm.vertex_count ?? (sm.vertices ? Math.floor(sm.vertices.length / 3) : 0),
+    triangleCount: sm.triangle_count ?? (sm.indices ? Math.floor(sm.indices.length / 3) : 0),
+    connectedComponents: sq.connected_components ?? null,
+    surfaceAreaM2: sq.surface_area_m2 ?? null,
+    meshDensityTriPerM2: sq.mesh_density_tri_per_m2 ?? null,
+    fusedPointCoveragePct: sq.fused_point_coverage_pct ?? null,
+    avgEdgeLengthM: sq.avg_edge_length_m ?? null,
+    maxEdgeLengthM: sq.max_edge_length_m ?? null,
+    normalConsistencyRatio: sq.normal_consistency_ratio ?? null,
+    degenerateTriangleCount: sq.degenerate_triangle_count ?? 0,
+    rejectedInconsistentTriangles: sq.rejected_inconsistent_triangles ?? 0,
+    boundingBox: {
+      minX: dims.min_x ?? null,
+      maxX: dims.max_x ?? null,
+      minZ: dims.min_z ?? null,
+      maxZ: dims.max_z ?? null,
+      heightM: dims.height_m ?? null
+    }
+  };
+}
+
+/**
  * Builds the finalized 3D Solid Surface + Overlapping Surfel SLAM Scene.
  * Validates room_dimensions before rendering. Never uses fabricated fallback dims.
  */

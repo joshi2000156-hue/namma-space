@@ -23,7 +23,14 @@ import {
 } from './indoorScene.js';
 import { ARNavigationController } from './arNavigation.js';
 import { LiveGuidedScanner } from './liveScanner.js';
-import { buildFinalized3DScene, disposeSceneGroup, setSceneLayerVisibility } from './semantic3DBuilder.js';
+import {
+  buildFinalized3DScene,
+  disposeSceneGroup,
+  setSceneLayerVisibility,
+  setMeshInspectionMode,
+  exportSurfaceMeshToPly,
+  computeGeometryDiagnostics
+} from './semantic3DBuilder.js';
 import { validateSceneGraph, isSceneUsable } from './types/sceneSchema.js';
 import { MapEditor2D } from './mapEditor.js';
 import { LocalisationManager } from './localisation.js';
@@ -450,7 +457,28 @@ function teleportToPoi(poiId) {
 }
 
 // --- 8. Apply Finalized AI Scene Graph from Backend (`pipeline/server.py`) ---
+let lastReconstructedSceneGraph = null;
+
+function updateDevGeometryDiagnostics() {
+  const isDevDiag =
+    (typeof window !== 'undefined' &&
+      (new URLSearchParams(window.location.search).get('diag') === '1' ||
+        window.localStorage?.getItem('nammaSpace.devDiag') === '1')) ||
+    (typeof import.meta !== 'undefined' && import.meta.env?.DEV);
+  if (!isDevDiag || typeof window === 'undefined') return;
+  window.__nammaGeomDiag = {
+    getDiagnostics: () => computeGeometryDiagnostics(lastReconstructedSceneGraph || {}),
+    setMeshMode: (mode) => setMeshInspectionMode(currentModelGroup, mode),
+    exportPly: (idx = 0) => {
+      const sm = lastReconstructedSceneGraph?.surface_meshes?.[idx];
+      return sm ? exportSurfaceMeshToPly(sm) : '';
+    }
+  };
+}
+
 async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
+  lastReconstructedSceneGraph = sceneGraph;
+  updateDevGeometryDiagnostics();
   // Validate scene before doing anything
   const validation = validateSceneGraph(sceneGraph);
   if (!validation.valid) {

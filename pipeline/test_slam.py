@@ -371,5 +371,45 @@ class TestSlamPipeline(unittest.TestCase):
         self.assertGreaterEqual(sg["room_dimensions"]["angular_coverage_deg"], 0.0)
 
 
+    def test_phase27_angled_wall_curved_furniture_and_outlier_fusion(self):
+        # 1. Angled 45-deg wall + curved hemisphere (furniture-like)
+        ts = np.linspace(0.0, 0.8, 12)
+        ys = np.linspace(0.0, 0.8, 12)
+        tt, yy = np.meshgrid(ts, ys)
+        angled_wall = np.column_stack([tt.ravel(), yy.ravel(), tt.ravel()])
+
+        phi = np.linspace(0.1, np.pi * 0.45, 8)
+        theta = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+        pp, th = np.meshgrid(phi, theta)
+        r = 0.28
+        dome = np.column_stack([
+            1.5 + r * np.sin(pp.ravel()) * np.cos(th.ravel()),
+            0.3 + r * np.cos(pp.ravel()),
+            1.5 + r * np.sin(pp.ravel()) * np.sin(th.ravel()),
+        ])
+        pts = np.vstack([angled_wall, dome])
+        mesh = slam_core.build_surface_mesh(pts, voxel_size=0.08, normal_consistency=True)
+        ok, errs = validate_surface_mesh(mesh)
+        self.assertTrue(ok, msg=f"Phase 2.7 mesh invalid: {errs}")
+        self.assertGreater(mesh["triangle_count"], 40)
+        self.assertGreaterEqual(mesh["quality"]["connected_components"], 2)
+        self.assertIn("avg_edge_length_m", mesh["quality"])
+        self.assertIn("normal_consistency_ratio", mesh["quality"])
+        self.assertGreater(mesh["quality"]["normal_consistency_ratio"], 0.6)
+
+        # 2. Multi-view noisy fusion + isolated single-view outlier rejection
+        gx, gz = np.meshgrid(np.linspace(0.0, 0.6, 12), np.linspace(0.0, 0.6, 12))
+        base = np.column_stack([gx.ravel(), np.zeros(144), gz.ravel()])
+        rng = np.random.default_rng(42)
+        obs = [
+            {"frame_id": 1, "points": base + rng.normal(0, 0.005, base.shape), "tracking_confidence": 0.9},
+            {"frame_id": 2, "points": np.vstack([base + rng.normal(0, 0.005, base.shape), [[9.5, 4.0, 9.5]]]), "tracking_confidence": 0.9},
+        ]
+        Pm, _, stats = slam_core.fuse_observations(obs, voxel_size=0.04, min_multiview_voxels=50)
+        self.assertIn("outliers_rejected", stats)
+        self.assertGreaterEqual(stats["outliers_rejected"], 1)
+        self.assertTrue(np.all(Pm[:, 0] < 2.0))
+
+
 if __name__ == "__main__":
     unittest.main()

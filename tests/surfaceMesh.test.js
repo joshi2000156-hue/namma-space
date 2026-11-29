@@ -5,7 +5,10 @@ import { validateSurfaceMesh, validateSceneGraph } from '../src/types/sceneSchem
 import {
   createReconstructedSurfaceMesh,
   disposeSceneGroup,
-  setSceneLayerVisibility
+  setSceneLayerVisibility,
+  setMeshInspectionMode,
+  exportSurfaceMeshToPly,
+  computeGeometryDiagnostics
 } from '../src/semantic3DBuilder.js';
 
 test('validateSurfaceMesh accepts valid empty mesh and valid triangle mesh', () => {
@@ -128,6 +131,44 @@ test('createReconstructedSurfaceMesh creates BufferGeometry with normals and col
   assert.equal(meshGroup.visible, false);
   assert.equal(root.userData.layers.pointCloud.visible, true);
   assert.equal(root.userData.layers.trajectoryLine.visible, false);
+
+  setMeshInspectionMode(root, 'wireframe');
+  assert.equal(mesh.material.wireframe, true);
+  setMeshInspectionMode(root, 'normals');
+  assert.ok(mesh.material instanceof THREE.MeshNormalMaterial);
+  setMeshInspectionMode(root, 'solid');
+  assert.equal(mesh.material.wireframe, false);
+
+  const ply = exportSurfaceMeshToPly({
+    vertices: [0, 0, 0, 1, 0, 0, 0, 0, 1],
+    indices: [0, 1, 2],
+    colors: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+  });
+  assert.ok(ply.startsWith('ply\nformat ascii 1.0'));
+  assert.ok(ply.includes('element vertex 3'));
+  assert.ok(ply.includes('element face 1'));
+  assert.ok(ply.includes('3 0 1 2'));
+
+  const diag = computeGeometryDiagnostics({
+    gaussian_splat_count: 100,
+    room_dimensions: { min_x: -1, max_x: 1, min_z: -1, max_z: 1, height_m: 2.5 },
+    quality: {
+      fusion_stats: { raw_point_count: 500, fused_voxel_count: 100, independent_frame_count: 5, multiview_ratio: 0.6 },
+      surface_quality: {
+        connected_components: 1,
+        surface_area_m2: 4.0,
+        mesh_density_tri_per_m2: 25,
+        fused_point_coverage_pct: 88.5,
+        avg_edge_length_m: 0.09,
+        max_edge_length_m: 0.14,
+        normal_consistency_ratio: 0.96
+      }
+    },
+    surface_meshes: [{ vertex_count: 3, triangle_count: 1 }]
+  });
+  assert.equal(diag.rawPointCount, 500);
+  assert.equal(diag.fusedPointCoveragePct, 88.5);
+  assert.equal(diag.normalConsistencyRatio, 0.96);
   assert.equal(root.userData.layers.frustumGroup.visible, true);
   assert.equal(root.userData.layers.referenceGridGroup.visible, false);
 

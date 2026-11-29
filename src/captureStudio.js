@@ -386,8 +386,17 @@ export function buildReconstructionReportData(sceneGraph = {}, captureSummary = 
       poseConsistency: poseConsistencyText
     },
     geometry: {
+      rawPointCount: (q.fusion_stats || {}).raw_point_count ?? 'N/A',
       splatCount,
+      independentFrames: (q.fusion_stats || {}).independent_frame_count ?? 'N/A',
+      multiviewRatioPct: typeof (q.fusion_stats || {}).multiview_ratio === 'number' ? `${((q.fusion_stats || {}).multiview_ratio * 100).toFixed(0)}%` : 'N/A',
       surfaceTriangles,
+      surfaceVertices: sg.surface_meshes?.[0]?.vertex_count ?? 'N/A',
+      surfaceAreaM2: typeof (q.surface_quality || sg.surface_meshes?.[0]?.quality || {}).surface_area_m2 === 'number' ? `${(q.surface_quality || sg.surface_meshes?.[0]?.quality).surface_area_m2.toFixed(2)} m²` : 'N/A',
+      connectedComponents: (q.surface_quality || sg.surface_meshes?.[0]?.quality || {}).connected_components ?? 'N/A',
+      fusedCoveragePct: typeof (q.surface_quality || sg.surface_meshes?.[0]?.quality || {}).fused_point_coverage_pct === 'number' ? `${(q.surface_quality || sg.surface_meshes?.[0]?.quality).fused_point_coverage_pct.toFixed(1)}%` : 'N/A',
+      avgEdgeLengthM: typeof (q.surface_quality || sg.surface_meshes?.[0]?.quality || {}).avg_edge_length_m === 'number' ? `${(q.surface_quality || sg.surface_meshes?.[0]?.quality).avg_edge_length_m.toFixed(3)} m` : 'N/A',
+      normalConsistency: typeof (q.surface_quality || sg.surface_meshes?.[0]?.quality || {}).normal_consistency_ratio === 'number' ? (q.surface_quality || sg.surface_meshes?.[0]?.quality).normal_consistency_ratio.toFixed(2) : 'N/A',
       spatialBinDensityPct:
         typeof q.spatial_bin_density_pct === 'number' ? `${q.spatial_bin_density_pct.toFixed(1)}%` : 'N/A',
       occupiedBins: q.occupied_spatial_bins ?? 'N/A',
@@ -476,6 +485,11 @@ export function formatReconstructionReportHtml(reportData) {
       <div class="recon-report-grid">
         <div><span>3D Splats / Points</span><strong>${escapeHtml(r.geometry.splatCount)}</strong></div>
         <div><span>Surface Triangles</span><strong>${escapeHtml(r.geometry.surfaceTriangles)}</strong></div>
+        <div><span>Surface Area</span><strong>${escapeHtml(r.geometry.surfaceAreaM2)}</strong></div>
+        <div><span>Components</span><strong>${escapeHtml(r.geometry.connectedComponents)}</strong></div>
+        <div><span>Fused Mesh Coverage</span><strong>${escapeHtml(r.geometry.fusedCoveragePct)}</strong></div>
+        <div><span>Multi-View Support</span><strong>${escapeHtml(r.geometry.multiviewRatioPct)}</strong></div>
+        <div><span>Avg Edge / Normal Cons.</span><strong>${escapeHtml(r.geometry.avgEdgeLengthM)} / ${escapeHtml(r.geometry.normalConsistency)}</strong></div>
         <div><span>Spatial Bin Density</span><strong>${escapeHtml(r.geometry.spatialBinDensityPct)}</strong></div>
         <div><span>Occupied Bins (0.5m)</span><strong>${escapeHtml(r.geometry.occupiedBins)} / ${escapeHtml(r.geometry.totalBboxBins)}</strong></div>
       </div>

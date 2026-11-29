@@ -596,8 +596,9 @@ def regularize_room(P: np.ndarray):
         if len(along) == 0 or (along.max() - along.min()) < 0.8:
             break
         idx = free[hit]
-        Q[idx, 0] -= dist[hit] * nrm[0]
-        Q[idx, 2] -= dist[hit] * nrm[1]
+        if len(idx) >= 20:
+            Q[idx, 0] -= dist[hit] * nrm[0]
+            Q[idx, 2] -= dist[hit] * nrm[1]
         free = free[~hit]
 
     def T(X):
@@ -692,14 +693,38 @@ def fuse_observations(
     mv_count = int(mv_mask.sum())
     sv_count = int(nv - mv_count)
     filter_applied = mv_count >= int(min_multiview_voxels)
+
+    key_set = set(map(tuple, uniq_keys.tolist()))
+    neighbor_counts = np.zeros(nv, dtype=np.int32)
+    for vi, (kx, ky, kz) in enumerate(uniq_keys.tolist()):
+        nb_c = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if (dx or dy or dz) and (kx + dx, ky + dy, kz + dz) in key_set:
+                        nb_c += 1
+        neighbor_counts[vi] = nb_c
+
     if filter_applied:
-        Pm, Cm, support_sel = Pm[mv_mask], Cm[mv_mask], frame_support[mv_mask]
+        keep_mask = mv_mask | (neighbor_counts >= 3)
+        outliers_rejected = int((~keep_mask).sum())
+        Pm, Cm, support_sel = Pm[keep_mask], Cm[keep_mask], frame_support[keep_mask]
     else:
-        support_sel = frame_support
+        keep_mask = neighbor_counts >= 1
+        if int(keep_mask.sum()) >= max(4, int(0.5 * nv)):
+            outliers_rejected = int((~keep_mask).sum())
+            Pm, Cm, support_sel = Pm[keep_mask], Cm[keep_mask], frame_support[keep_mask]
+        else:
+            outliers_rejected = 0
+            support_sel = frame_support
 
     if len(Pm) > max_points:
         top = np.argsort(-support_sel)[:max_points]
         Pm, Cm = Pm[top], Cm[top]
+        support_sel = support_sel[top]
+
+    strong_kept = int((support_sel >= 2).sum())
+    weak_kept = int((support_sel < 2).sum())
 
     return Pm, Cm, {
         "raw_point_count": int(len(P)),
@@ -707,6 +732,9 @@ def fuse_observations(
         "independent_frame_count": int(len(distinct_frames)),
         "multiview_voxel_count": mv_count,
         "single_view_voxel_count": sv_count,
+        "strong_multiview_kept": strong_kept,
+        "weak_single_view_kept": weak_kept,
+        "outliers_rejected": outliers_rejected,
         "multiview_ratio": round(mv_count / max(1, nv), 3),
         "multiview_filter_applied": bool(filter_applied),
     }
@@ -857,6 +885,8 @@ def build_surface_mesh(
     seen_tris = set()
     tris = []
     rejected_inconsistent = 0
+    degenerate_rejected = 0
+    incident_tri_counts = np.zeros(nv, dtype=np.int32)
 
     def _edge_consistent(u_idx: int, v_idx: int) -> bool:
         if not normal_consistency:
@@ -875,7 +905,7 @@ def build_surface_mesh(
         return True
 
     def _try_add_tri(a: int, b: int, c: int):
-        nonlocal rejected_inconsistent
+        nonlocal rejected_inconsistent, degenerate_rejected
         if a == b or b == c or a == c:
             return
         key = tuple(sorted((a, b, c)))
@@ -885,20 +915,28 @@ def build_surface_mesh(
         e1 = vb - va
         e2 = vc - va
         e3 = vc - vb
-        if (
-            np.dot(e1, e1) > max_edge_sq
-            or np.dot(e2, e2) > max_edge_sq
-            or np.dot(e3, e3) > max_edge_sq
-        ):
+        d1, d2, d3 = float(np.dot(e1, e1)), float(np.dot(e2, e2)), float(np.dot(e3, e3))
+        if d1 > max_edge_sq or d2 > max_edge_sq or d3 > max_edge_sq:
             return
         cross = np.cross(e1, e2)
-        if np.dot(cross, cross) < 1e-12:
+        cross_sq = float(np.dot(cross, cross))
+        max_e2 = max(d1, d2, d3)
+        if cross_sq < 1e-12 or (max_e2 > 1e-9 and (0.5 * math.sqrt(cross_sq) / max_e2) < 0.04):
+            degenerate_rejected += 1
             return
         if not (_edge_consistent(a, b) and _edge_consistent(b, c) and _edge_consistent(a, c)):
             rejected_inconsistent += 1
             return
         seen_tris.add(key)
-        tris.append((a, b, c))
+        # Orient triangle consistently with local PCA normal if available
+        n_avg = N_local[a] + N_local[b] + N_local[c]
+        if float(np.dot(n_avg, n_avg)) > 1e-9 and float(np.dot(cross, n_avg)) < 0.0:
+            tris.append((a, c, b))
+        else:
+            tris.append((a, b, c))
+        incident_tri_counts[a] += 1
+        incident_tri_counts[b] += 1
+        incident_tri_counts[c] += 1
 
     def _emit_quad_or_tri(i0, i1, i2, i3):
         present = [idx for idx in (i0, i1, i2, i3) if idx is not None]
@@ -943,6 +981,47 @@ def build_surface_mesh(
             ixyz = voxel_map.get((x + 1, y + 1, z + 1))
             if iyz is not None and ixyz is not None:
                 _emit_quad_or_tri(i000, ix1, ixyz, iyz)
+
+    # Local 2D tangent-plane triangulation for under-triangulated angled/curved surfaces
+    if normal_consistency and nv >= 6:
+        nb_r2_tan = (1.75 * vs) ** 2
+        for (x, y, z), vid in voxel_map.items():
+            if incident_tri_counts[vid] >= 2 or planarity[vid] < 0.20:
+                continue
+            n_cur = N_local[vid]
+            if float(np.dot(n_cur, n_cur)) < 0.5:
+                continue
+            v_cur = V[vid]
+            ref = np.array([1.0, 0.0, 0.0]) if abs(n_cur[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+            u_ax = np.cross(n_cur, ref)
+            u_norm = float(np.linalg.norm(u_ax))
+            if u_norm < 1e-9:
+                continue
+            u_ax /= u_norm
+            v_ax = np.cross(n_cur, u_ax)
+            ang_nbs = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        if dx == 0 and dy == 0 and dz == 0:
+                            continue
+                        nid = voxel_map.get((x + dx, y + dy, z + dz))
+                        if nid is None:
+                            continue
+                        diff = V[nid] - v_cur
+                        if float(np.dot(diff, diff)) <= nb_r2_tan:
+                            ang = math.atan2(float(np.dot(diff, v_ax)), float(np.dot(diff, u_ax)))
+                            ang_nbs.append((ang, nid))
+            if len(ang_nbs) < 3:
+                continue
+            ang_nbs.sort(key=lambda item: item[0])
+            m_nb = len(ang_nbs)
+            for k_nb in range(m_nb):
+                a1, id1 = ang_nbs[k_nb]
+                a2, id2 = ang_nbs[(k_nb + 1) % m_nb]
+                da = (a2 - a1) % (2.0 * math.pi)
+                if da < 2.2:
+                    _try_add_tri(vid, id1, id2)
 
     if len(tris) < 2:
         return _empty_surface_mesh(0.0, vs)
@@ -990,6 +1069,20 @@ def build_surface_mesh(
                     visited[nb] = True
                     stack.append(nb)
 
+    # Edge length & normal consistency diagnostics
+    e1_len = np.linalg.norm(v1 - v0, axis=1)
+    e2_len = np.linalg.norm(v2 - v0, axis=1)
+    e3_len = np.linalg.norm(v2 - v1, axis=1)
+    all_edges = np.concatenate([e1_len, e2_len, e3_len])
+    avg_edge_length_m = round(float(np.mean(all_edges)), 4) if len(all_edges) > 0 else 0.0
+    max_edge_length_m = round(float(np.max(all_edges)), 4) if len(all_edges) > 0 else 0.0
+
+    fn_norms = np.linalg.norm(face_normals, axis=1, keepdims=True)
+    fn_unit = np.divide(face_normals, np.maximum(1e-9, fn_norms))
+    avg_vn = vert_normals[tri_remapped[:, 0]] + vert_normals[tri_remapped[:, 1]] + vert_normals[tri_remapped[:, 2]]
+    avg_vn_unit = np.divide(avg_vn, np.maximum(1e-9, np.linalg.norm(avg_vn, axis=1, keepdims=True)))
+    normal_consistency_ratio = round(float(np.mean(np.abs(np.sum(fn_unit * avg_vn_unit, axis=1)))), 3)
+
     triangulated_vertex_ratio = float(len(used_verts) / max(1, nv))
     mesh_density = float(len(tri_remapped) / max(0.01, surface_area_m2))
     # Honest geometric confidence (never claims 99% on partial monocular scans)
@@ -1010,9 +1103,14 @@ def build_surface_mesh(
             "is_partial": bool(is_partial),
             "voxel_size_m": round(vs, 3),
             "triangulated_vertex_ratio": round(triangulated_vertex_ratio, 3),
+            "fused_point_coverage_pct": round(triangulated_vertex_ratio * 100.0, 1),
             "surface_area_m2": round(surface_area_m2, 2),
             "connected_components": int(connected_components),
             "mesh_density_tri_per_m2": round(mesh_density, 1),
+            "avg_edge_length_m": avg_edge_length_m,
+            "max_edge_length_m": max_edge_length_m,
+            "normal_consistency_ratio": normal_consistency_ratio,
+            "degenerate_triangle_count": int(degenerate_rejected),
             "rejected_inconsistent_triangles": int(rejected_inconsistent),
             "observed_coverage": "unknown",
             "scale_note": "relative_assumed",
@@ -1357,6 +1455,7 @@ def process_scan(S, payload: dict) -> dict:
             "regularization_confidence": regularization_confidence,
             "surface_confidence": surface_mesh["quality"]["confidence"],
             "surface_triangle_count": surface_mesh["triangle_count"],
+            "surface_quality": surface_mesh["quality"],
             "observed_coverage": "unknown",
             "fusion_stats": fusion_stats,
             "pose_consistency": pose_consistency,
