@@ -395,6 +395,33 @@ export function buildReconstructionReportData(sceneGraph = {}, captureSummary = 
       surfaceConfidence: q.surface_confidence ?? 'N/A',
       regularizationConfidence: q.regularization_confidence ?? 'N/A'
     },
+    alignment: (() => {
+      const ad = q.alignment_diagnostics;
+      if (!ad || typeof ad !== 'object') {
+        return {
+          status: q.regularization_confidence || 'Unavailable',
+          floorNormal: 'Unavailable',
+          inlierRatio: 'Unavailable',
+          rmsResidual: 'Unavailable',
+          appliedRotation: 'Unavailable',
+          regularizationApplied: q.regularization_confidence === 'applied' ? 'Yes' : 'No',
+          wallSnapping: 'Unavailable',
+          reason: 'Alignment diagnostics not reported by this scan.'
+        };
+      }
+      return {
+        status: ad.status || 'unknown',
+        floorNormal: Array.isArray(ad.estimated_normal)
+          ? `(${ad.estimated_normal.map((v) => Number(v).toFixed(3)).join(', ')})`
+          : 'Unavailable',
+        inlierRatio: typeof ad.inlier_ratio === 'number' ? `${(ad.inlier_ratio * 100).toFixed(1)}%` : 'Unavailable',
+        rmsResidual: typeof ad.rms_residual_m === 'number' ? `${ad.rms_residual_m.toFixed(4)} m` : 'Unavailable',
+        appliedRotation: typeof ad.applied_rotation_deg === 'number' ? `${ad.applied_rotation_deg.toFixed(2)}°` : 'Unavailable',
+        regularizationApplied: ad.regularization_applied ? 'Applied' : 'Preserved original',
+        wallSnapping: ad.wall_snapping_applied ? `Yes (${ad.walls_snapped_count} planes)` : 'No',
+        reason: ad.reason || ''
+      };
+    })(),
     roomEstimation: {
       widthM:
         typeof bounds.width_m === 'number'
@@ -479,6 +506,18 @@ export function formatReconstructionReportHtml(reportData) {
         <div><span>Spatial Bin Density</span><strong>${escapeHtml(r.geometry.spatialBinDensityPct)}</strong></div>
         <div><span>Occupied Bins (0.5m)</span><strong>${escapeHtml(r.geometry.occupiedBins)} / ${escapeHtml(r.geometry.totalBboxBins)}</strong></div>
       </div>
+    </div>
+    <div class="recon-report-section">
+      <h4>Geometry Alignment Diagnostics</h4>
+      <div class="recon-report-grid">
+        <div><span>Floor Status (Est.)</span><strong>${escapeHtml(r.alignment.status)}</strong></div>
+        <div><span>Floor Normal (Est.)</span><strong>${escapeHtml(r.alignment.floorNormal)}</strong></div>
+        <div><span>Inlier Ratio (Meas.)</span><strong>${escapeHtml(r.alignment.inlierRatio)}</strong></div>
+        <div><span>Plane Residual (Meas.)</span><strong>${escapeHtml(r.alignment.rmsResidual)}</strong></div>
+        <div><span>Rotation Applied</span><strong>${escapeHtml(r.alignment.appliedRotation)}</strong></div>
+        <div><span>Regularization / Walls</span><strong>${escapeHtml(r.alignment.regularizationApplied)} / ${escapeHtml(r.alignment.wallSnapping)}</strong></div>
+      </div>
+      ${r.alignment.reason ? `<p class="recon-scale-note">${escapeHtml(r.alignment.reason)}</p>` : ''}
     </div>
     <div class="recon-report-section">
       <h4>Room Estimation &amp; Scale</h4>

@@ -516,46 +516,164 @@ def _align_rot(n, target):
     return np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
 
 
-def regularize_room(P: np.ndarray):
+def regularize_room_with_diagnostics(P: np.ndarray):
     """
-    Levels the cloud with a RANSAC floor plane (fixes the unknown phone pitch), then snaps
-    floor, ceiling and vertical walls onto clean planes (indoor rooms are made of planes).
-    Returns (new_points, transform_fn) where transform_fn maps any (N,3) array the same way.
+    Conservatively levels the point cloud using a validated floor plane and performs
+    cautious vertical wall snapping without forcing Manhattan 90-degree geometry.
+    Returns (new_points, transform_fn, diagnostics_dict).
+    If floor evidence is weak, small-extent, noisy, or ambiguous, preserves input orientation.
     """
-    rng = np.random.default_rng(7)
-    R_al, origin = np.eye(3), np.zeros(3)
+    P_arr = np.asarray(P, dtype=np.float64)
+    diag = {
+        "candidate_found": False,
+        "candidate_point_count": 0,
+        "inlier_count": 0,
+        "inlier_ratio": 0.0,
+        "estimated_normal": None,
+        "angle_from_vertical_deg": None,
+        "rms_residual_m": None,
+        "floor_extent_m": None,
+        "status": "no_candidate",
+        "reason": "Insufficient points for floor estimation.",
+        "applied_rotation_deg": 0.0,
+        "regularization_applied": False,
+        "wall_snapping_applied": False,
+        "walls_snapped_count": 0,
+    }
+    if P_arr.ndim != 2 or P_arr.shape[1] != 3 or len(P_arr) < 100:
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
 
-    low = P[P[:, 1] < np.percentile(P[:, 1], 35)]
-    if len(low) > 500:
-        sub = low[rng.choice(len(low), min(len(low), 15000), replace=False)]
-        best, bestn = None, 0
-        for _ in range(250):
-            a, b, c = sub[rng.choice(len(sub), 3, replace=False)]
-            n = np.cross(b - a, c - a)
-            nn = np.linalg.norm(n)
-            if nn < 1e-9:
+    rng = np.random.default_rng(7)
+    low_thresh = np.percentile(P_arr[:, 1], 40)
+    low = P_arr[P_arr[:, 1] <= low_thresh]
+    diag["candidate_point_count"] = int(len(low))
+
+    if len(low) < 150:
+        diag["status"] = "rejected_sparse"
+        diag["reason"] = f"Too few lower-region points ({len(low)} < 150)."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    sub = low[rng.choice(len(low), min(len(low), 15000), replace=False)]
+    best, bestn = None, 0
+    for _ in range(300):
+        a, b, c = sub[rng.choice(len(sub), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        nn = np.linalg.norm(n)
+        if nn < 1e-9:
+            continue
+        n = n / nn
+        if abs(n[1]) < 0.80:
+            continue
+        if n[1] < 0:
+            n = -n
+        cnt = int((np.abs((sub - a) @ n) < 0.05).sum())
+        if cnt > bestn:
+            best, bestn = (n, a), cnt
+
+    if best is None or bestn == 0:
+        diag["status"] = "no_candidate"
+        diag["reason"] = "No approximately horizontal plane candidate found."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    n_est, a_est = best
+    # Refine normal via SVD on inliers
+    dists_sub = np.abs((sub - a_est) @ n_est)
+    inlier_mask_sub = dists_sub < 0.05
+    inlier_pts = sub[inlier_mask_sub]
+    if len(inlier_pts) >= 20:
+        centroid = inlier_pts.mean(axis=0)
+        _, _, vt = np.linalg.svd(inlier_pts - centroid, full_matrices=False)
+        n_ref = vt[-1]
+        if n_ref[1] < 0:
+            n_ref = -n_ref
+        if abs(n_ref[1]) >= 0.78:
+            n_est = n_ref / max(1e-9, float(np.linalg.norm(n_ref)))
+            a_est = centroid
+
+    signed_dists = (sub - a_est) @ n_est
+    inlier_mask = np.abs(signed_dists) < 0.05
+    inliers = sub[inlier_mask]
+    inlier_count = int(len(inliers))
+    inlier_ratio = float(inlier_count / max(1, len(sub)))
+    band_mask = np.abs(signed_dists) < 0.10
+    rms_res = float(np.sqrt(np.mean(signed_dists[band_mask] ** 2))) if int(band_mask.sum()) > 0 else 999.0
+    angle_deg = float(math.degrees(math.acos(min(1.0, max(-1.0, float(n_est[1]))))))
+
+    # Measure spatial extent of inliers in the plane tangent frame
+    ref_ax = np.array([1.0, 0.0, 0.0]) if abs(n_est[0]) < 0.8 else np.array([0.0, 0.0, 1.0])
+    u_ax = np.cross(n_est, ref_ax)
+    u_ax /= max(1e-9, float(np.linalg.norm(u_ax)))
+    v_ax = np.cross(n_est, u_ax)
+    u_proj = (inliers - a_est) @ u_ax
+    v_proj = (inliers - a_est) @ v_ax
+    span_u = float(np.percentile(u_proj, 98) - np.percentile(u_proj, 2)) if inlier_count >= 10 else 0.0
+    span_v = float(np.percentile(v_proj, 98) - np.percentile(v_proj, 2)) if inlier_count >= 10 else 0.0
+
+    # Check for competing parallel/horizontal plane (> 0.20m away)
+    rem_sub = sub[~inlier_mask]
+    competing_best = 0
+    if len(rem_sub) >= 100:
+        for _ in range(120):
+            ca, cb, cc = rem_sub[rng.choice(len(rem_sub), 3, replace=False)]
+            cn = np.cross(cb - ca, cc - ca)
+            cnn = np.linalg.norm(cn)
+            if cnn < 1e-9:
                 continue
-            n = n / nn
-            if abs(n[1]) < 0.8:
+            cn = cn / cnn
+            if abs(cn[1]) < 0.80:
                 continue
-            if n[1] < 0:
-                n = -n
-            cnt = int((np.abs((sub - a) @ n) < 0.05).sum())
-            if cnt > bestn:
-                best, bestn = (n, a), cnt
-        if best is not None and bestn > 0.08 * len(sub):
-            n, a = best
-            R_al, origin = _align_rot(n, np.array([0.0, 1.0, 0.0])), a
+            cnt2 = int((np.abs((rem_sub - ca) @ cn) < 0.05).sum())
+            if cnt2 > competing_best:
+                competing_best = cnt2
+
+    diag.update({
+        "candidate_found": True,
+        "inlier_count": inlier_count,
+        "inlier_ratio": round(inlier_ratio, 3),
+        "estimated_normal": [round(float(x), 4) for x in n_est],
+        "angle_from_vertical_deg": round(angle_deg, 2),
+        "rms_residual_m": round(rms_res, 4),
+        "floor_extent_m": [round(span_u, 2), round(span_v, 2)],
+    })
+
+    # Conservative acceptance gates
+    if inlier_count < max(120, int(0.18 * len(sub))):
+        diag["status"] = "rejected_sparse"
+        diag["reason"] = f"Low floor inlier ratio ({inlier_ratio:.1%}, {inlier_count} pts)."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    if min(span_u, span_v) < 0.45 or max(span_u, span_v) < 0.85:
+        diag["status"] = "rejected_small_extent"
+        diag["reason"] = f"Candidate plane too small ({span_u:.2f}m x {span_v:.2f}m) — likely furniture/partial patch."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    if rms_res > 0.035:
+        diag["status"] = "rejected_residual"
+        diag["reason"] = f"High plane RMS residual ({rms_res:.3f}m > 0.035m)."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    if competing_best > 0.85 * inlier_count:
+        diag["status"] = "rejected_ambiguous"
+        diag["reason"] = f"Ambiguous competing horizontal plane ({competing_best} vs {inlier_count} inliers)."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    if angle_deg > 22.0 and (inlier_ratio < 0.28 or min(span_u, span_v) < 0.65):
+        diag["status"] = "rejected_angle"
+        diag["reason"] = f"Large tilt ({angle_deg:.1f}°) without strong broad-floor support."
+        return P_arr.copy(), (lambda X: np.asarray(X, dtype=np.float64)), diag
+
+    R_al = _align_rot(n_est, np.array([0.0, 1.0, 0.0]))
+    origin = a_est
 
     def T0(X):
         return (np.asarray(X, dtype=np.float64) - origin) @ R_al.T
 
-    Q = T0(P)
+    Q = T0(P_arr)
     floor_y = float(np.median(Q[np.abs(Q[:, 1]) < 0.12, 1])) if np.any(np.abs(Q[:, 1]) < 0.12) else 0.0
     Q[:, 1] -= floor_y
     Q[np.abs(Q[:, 1]) < 0.07, 1] = 0.0
 
-    # ceiling: strongest y-peak above 1.9 m
+    # Ceiling: strongest y-peak above 1.9 m (only if clear concentration exists)
     ceil_y = None
     hi = Q[:, 1][(Q[:, 1] > 1.9) & (Q[:, 1] < 3.4)]
     if len(hi) > 0.02 * len(Q):
@@ -566,16 +684,17 @@ def regularize_room(P: np.ndarray):
             m = np.abs(Q[:, 1] - ceil_y) < 0.08
             Q[m, 1] = ceil_y
 
-    # vertical walls: 2D RANSAC lines in the x-z plane, points snapped onto the line
+    # Conservative vertical wall snapping: require both horizontal span >= 0.85m AND vertical span >= 0.55m
     top = (ceil_y - 0.2) if ceil_y else 2.3
     band = np.where((Q[:, 1] > 0.25) & (Q[:, 1] < top))[0]
     free = band.copy()
+    walls_snapped = 0
     for _ in range(6):
         if len(free) < 800:
             break
         cand = free[rng.choice(len(free), min(len(free), 20000), replace=False)]
         xz = Q[cand][:, [0, 2]]
-        best, bestc = None, 0
+        best_w, bestc = None, 0
         for _ in range(200):
             i, j = rng.choice(len(xz), 2, replace=False)
             d = xz[j] - xz[i]
@@ -585,19 +704,24 @@ def regularize_room(P: np.ndarray):
             nrm = np.array([-d[1], d[0]]) / L
             cnt = int((np.abs((xz - xz[i]) @ nrm) < 0.06).sum())
             if cnt > bestc:
-                best, bestc = (xz[i].copy(), nrm), cnt
-        if best is None or bestc < max(300, 0.05 * len(cand)):
+                best_w, bestc = (xz[i].copy(), nrm), cnt
+        if best_w is None or bestc < max(300, 0.06 * len(cand)):
             break
-        p0, nrm = best
+        p0, nrm = best_w
         dist = (Q[free][:, [0, 2]] - p0) @ nrm
         hit = np.abs(dist) < 0.06
-        tdir = np.array([nrm[1], -nrm[0]])
-        along = (Q[free][hit][:, [0, 2]] - p0) @ tdir
-        if len(along) == 0 or (along.max() - along.min()) < 0.8:
-            break
         idx = free[hit]
+        if len(idx) < 80:
+            break
+        tdir = np.array([nrm[1], -nrm[0]])
+        along = (Q[idx][:, [0, 2]] - p0) @ tdir
+        y_span = float(Q[idx, 1].max() - Q[idx, 1].min())
+        if len(along) == 0 or (along.max() - along.min()) < 0.85 or y_span < 0.55:
+            free = free[~hit]
+            continue
         Q[idx, 0] -= dist[hit] * nrm[0]
         Q[idx, 2] -= dist[hit] * nrm[1]
+        walls_snapped += 1
         free = free[~hit]
 
     def T(X):
@@ -606,6 +730,20 @@ def regularize_room(P: np.ndarray):
         Y[:, 1] -= floor_y
         return Y
 
+    diag.update({
+        "status": "accepted",
+        "reason": f"Aligned floor plane ({angle_deg:.2f}° tilt, {inlier_ratio:.1%} inliers, {span_u:.2f}m×{span_v:.2f}m).",
+        "applied_rotation_deg": round(angle_deg, 2),
+        "regularization_applied": True,
+        "wall_snapping_applied": walls_snapped > 0,
+        "walls_snapped_count": int(walls_snapped),
+    })
+    return Q, T, diag
+
+
+def regularize_room(P: np.ndarray):
+    """Backward-compatible wrapper returning (Q, T)."""
+    Q, T, _ = regularize_room_with_diagnostics(P)
     return Q, T
 
 
@@ -1224,12 +1362,32 @@ def process_scan(S, payload: dict) -> dict:
 
     # H-07 fix: skip room regularization on sparse point clouds (< 5000 pts)
     if len(Pm) >= 5000:
-        Pm, T = regularize_room(Pm)
-        sess.trajectory = [[round(float(v), 3) for v in T(np.array([p]))[0]] for p in sess.trajectory]
-        raw_dets = [{**d, **dict(zip(("x", "y", "z"), [float(v) for v in T(np.array([[d["x"], d["y"], d["z"]]]))[0]]))} for d in raw_dets]
-        regularization_confidence = "applied"
+        Pm, T, alignment_diagnostics = regularize_room_with_diagnostics(Pm)
+        if alignment_diagnostics["regularization_applied"]:
+            sess.trajectory = [[round(float(v), 3) for v in T(np.array([p]))[0]] for p in sess.trajectory]
+            raw_dets = [{**d, **dict(zip(("x", "y", "z"), [float(v) for v in T(np.array([[d["x"], d["y"], d["z"]]]))[0]]))} for d in raw_dets]
+            regularization_confidence = "applied"
+        else:
+            regularization_confidence = alignment_diagnostics["status"]
+            quality_warnings.append(f"Floor alignment not applied ({alignment_diagnostics['reason']}).")
     else:
         regularization_confidence = "skipped_sparse"
+        alignment_diagnostics = {
+            "candidate_found": False,
+            "candidate_point_count": 0,
+            "inlier_count": 0,
+            "inlier_ratio": 0.0,
+            "estimated_normal": None,
+            "angle_from_vertical_deg": None,
+            "rms_residual_m": None,
+            "floor_extent_m": None,
+            "status": "skipped_sparse",
+            "reason": f"Skipped ({len(Pm)} points < 5000 threshold).",
+            "applied_rotation_deg": 0.0,
+            "regularization_applied": False,
+            "wall_snapping_applied": False,
+            "walls_snapped_count": 0,
+        }
         quality_warnings.append(f"Room regularization skipped ({len(Pm)} points < 5000 threshold).")
     n_pts = len(Pm)
 
@@ -1355,6 +1513,7 @@ def process_scan(S, payload: dict) -> dict:
             "scale_note": "relative_assumed",
             "depth_confidence": "relative_assumed",  # C-09: MiDaS depth is relative, not independently metric
             "regularization_confidence": regularization_confidence,
+            "alignment_diagnostics": alignment_diagnostics,
             "surface_confidence": surface_mesh["quality"]["confidence"],
             "surface_triangle_count": surface_mesh["triangle_count"],
             "observed_coverage": "unknown",

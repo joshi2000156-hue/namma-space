@@ -371,5 +371,65 @@ class TestSlamPipeline(unittest.TestCase):
         self.assertGreaterEqual(sg["room_dimensions"]["angular_coverage_deg"], 0.0)
 
 
+    def test_phase27a_floor_alignment_cases_abcd(self):
+        def make_room():
+            fx, fz = np.meshgrid(np.linspace(-1.5, 1.5, 35), np.linspace(-1.5, 1.5, 35))
+            floor = np.column_stack([fx.ravel(), np.zeros(fx.size), fz.ravel()])
+            wx, wy = np.meshgrid(np.linspace(-1.5, 1.5, 30), np.linspace(0.05, 2.2, 25))
+            wall1 = np.column_stack([wx.ravel(), wy.ravel(), np.full(wx.size, -1.5)])
+            wall2 = np.column_stack([np.full(wx.size, 1.5), wy.ravel(), wx.ravel()])
+            return np.vstack([floor, wall1, wall2])
+
+        # Case A: Known horizontal floor + two perpendicular vertical walls
+        room = make_room()
+        Q_a, _, diag_a = slam_core.regularize_room_with_diagnostics(room)
+        self.assertEqual(diag_a["status"], "accepted")
+        self.assertLess(diag_a["angle_from_vertical_deg"], 1.0)
+        self.assertTrue(diag_a["regularization_applied"])
+
+        # Case B: Globally tilted room at 5, 10, 20, 30 degrees
+        for deg in (5, 10, 20, 30):
+            rad = np.radians(deg)
+            Rx = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(rad), -np.sin(rad)], [0.0, np.sin(rad), np.cos(rad)]])
+            tilted = room @ Rx.T
+            Q_b, _, diag_b = slam_core.regularize_room_with_diagnostics(tilted)
+            self.assertEqual(diag_b["status"], "accepted", msg=f"Failed at {deg} deg: {diag_b}")
+            self.assertAlmostEqual(diag_b["applied_rotation_deg"], float(deg), delta=1.5)
+            # Wall1 points (last 2*750 -> first 750 of walls) should be near z = const after alignment
+            w1_after = Q_b[35 * 35 : 35 * 35 + 30 * 25]
+            self.assertLess(float(np.std(w1_after[:, 2])), 0.05, msg=f"Wall1 distorted at {deg} deg")
+
+        # Case C1: Small horizontal tabletop (0.35m x 0.35m) with tilted background points -> must reject small extent
+        tx, tz = np.meshgrid(np.linspace(0.0, 0.35, 20), np.linspace(0.0, 0.35, 20))
+        tabletop = np.column_stack([tx.ravel(), np.full(tx.size, 0.75), tz.ravel()])
+        # Add sparse scattered points above
+        rng = np.random.default_rng(99)
+        bg = rng.uniform([-1.0, 0.8, -1.0], [1.0, 2.0, 1.0], size=(600, 3))
+        Q_c1, _, diag_c1 = slam_core.regularize_room_with_diagnostics(np.vstack([tabletop, bg]))
+        self.assertFalse(diag_c1["regularization_applied"])
+        self.assertEqual(diag_c1["status"], "rejected_small_extent")
+
+        # Case C2: Noisy floor (std 0.06m -> rms > 0.035m) -> must reject high residual
+        fx, fz = np.meshgrid(np.linspace(-1.5, 1.5, 30), np.linspace(-1.5, 1.5, 30))
+        noisy_floor = np.column_stack([fx.ravel(), rng.normal(0.0, 0.07, fx.size), fz.ravel()])
+        Q_c2, _, diag_c2 = slam_core.regularize_room_with_diagnostics(noisy_floor)
+        self.assertFalse(diag_c2["regularization_applied"])
+        self.assertIn(diag_c2["status"], ("rejected_residual", "rejected_sparse"))
+
+        # Case C3: Two competing horizontal planes with equal support -> must reject as ambiguous
+        p1 = np.column_stack([fx.ravel(), np.zeros(fx.size), fz.ravel()])
+        p2 = np.column_stack([fx.ravel(), np.full(fx.size, 0.25), fz.ravel()])
+        upper = rng.uniform([-1.5, 1.0, -1.5], [1.5, 2.2, 1.5], size=(3000, 3))
+        Q_c3, _, diag_c3 = slam_core.regularize_room_with_diagnostics(np.vstack([p1, p2, upper]))
+        self.assertFalse(diag_c3["regularization_applied"])
+        self.assertEqual(diag_c3["status"], "rejected_ambiguous")
+
+        # Case D: Sparse / insufficient evidence -> preserves input geometry unchanged
+        sparse = rng.uniform(-1.0, 1.0, size=(80, 3))
+        Q_d, _, diag_d = slam_core.regularize_room_with_diagnostics(sparse)
+        self.assertFalse(diag_d["regularization_applied"])
+        np.testing.assert_allclose(Q_d, sparse)
+
+
 if __name__ == "__main__":
     unittest.main()
