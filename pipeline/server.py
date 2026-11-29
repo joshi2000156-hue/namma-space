@@ -128,11 +128,18 @@ IGNORED_CLASSES = {"person", "spoon", "fork", "knife", "remote", "cell phone"}
 
 
 def decode_base64_image(b64_str: str):
+    if not isinstance(b64_str, str) or not b64_str:
+        return None
     if "," in b64_str:
         b64_str = b64_str.split(",", 1)[1]
-    raw = base64.b64decode(b64_str)
-    arr = np.frombuffer(raw, dtype=np.uint8)
-    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    try:
+        raw = base64.b64decode(b64_str, validate=True)
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
 
 
 def compute_raw_midas_inverse_depth(bgr_img, grid_w: int = 96, grid_h: int = 72) -> np.ndarray:
@@ -896,10 +903,14 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    port = 8000
-    server = FastThreadingHTTPServer(("127.0.0.1", port), ReconstructionRequestHandler)
+    import os
+    port = int(os.environ.get("PORT", 8000))
+    # Bind to 0.0.0.0 when HOST env var is set (production deployment).
+    # Default to 127.0.0.1 for local development safety.
+    host = os.environ.get("HOST", "127.0.0.1")
+    server = FastThreadingHTTPServer((host, port), ReconstructionRequestHandler)
     print(
-        f"[SLAM SERVER] Namma Space Real-Time Split-Screen SLAM Server listening on http://127.0.0.1:{port}",
+        f"[SLAM SERVER] Namma Space Real-Time Split-Screen SLAM Server listening on http://{host}:{port}",
         flush=True,
     )
     threading.Thread(target=_load_ai_models_background, daemon=True).start()

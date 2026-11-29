@@ -252,8 +252,10 @@ export function rebuildOccupancyFromCustomModel(modelRoot, pathfinder) {
       const sizeX = box.max.x - box.min.x;
       const sizeZ = box.max.z - box.min.z;
 
+      const maxExtentX = pathfinder.widthMeters * 0.9;
+      const maxExtentZ = pathfinder.depthMeters * 0.9;
       // Ignore flat floor planes or ceiling lights; register vertical obstacles
-      if (box.max.y > 0.25 && box.min.y < 1.8 && height > 0.25 && sizeX < 22 && sizeZ < 16) {
+      if (box.max.y > 0.25 && box.min.y < 1.8 && height > 0.25 && sizeX < maxExtentX && sizeZ < maxExtentZ) {
         pathfinder.addObstacleBox(
           box.min.x,
           box.min.z,

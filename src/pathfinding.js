@@ -1,6 +1,11 @@
 /**
  * Namma Space - 2D Floor Occupancy Grid & Obstacle-Aware A* Pathfinding Engine
  * Computes non-colliding walkable indoor routes around walls and furniture.
+ *
+ * Grid state values:
+ *   0 = FREE (walkable floor)
+ *   1 = OCCUPIED (physical obstacle: wall / furniture)
+ *   2 = UNKNOWN (not observed; treated as non-traversable for safe navigation)
  */
 
 export class IndoorPathfinder {
@@ -17,7 +22,7 @@ export class IndoorPathfinder {
     this.cols = Math.ceil(widthMeters / cellSize);
     this.rows = Math.ceil(depthMeters / cellSize);
 
-    // 0 = walkable floor, 1 = physical obstacle (wall / furniture)
+    // 0 = FREE, 1 = OCCUPIED, 2 = UNKNOWN
     this.grid = new Uint8Array(this.cols * this.rows);
     this.obstacles = [];
   }
@@ -28,14 +33,17 @@ export class IndoorPathfinder {
   }
 
   /**
-   * Convert world (x, z) in meters to grid (col, row)
+   * Convert world (x, z) in meters to grid (col, row).
+   * Returns { col, row, outOfBounds } — callers MUST check outOfBounds.
    */
   worldToGrid(x, z) {
     const col = Math.floor((x + this.widthMeters / 2) / this.cellSize);
     const row = Math.floor((z + this.depthMeters / 2) / this.cellSize);
+    const outOfBounds = col < 0 || col >= this.cols || row < 0 || row >= this.rows;
     return {
       col: Math.max(0, Math.min(this.cols - 1, col)),
-      row: Math.max(0, Math.min(this.rows - 1, row))
+      row: Math.max(0, Math.min(this.rows - 1, row)),
+      outOfBounds
     };
   }
 
@@ -71,13 +79,15 @@ export class IndoorPathfinder {
   }
 
   isWorldPointWalkable(x, z) {
-    const { col, row } = this.worldToGrid(x, z);
+    const { col, row, outOfBounds } = this.worldToGrid(x, z);
+    if (outOfBounds) return false;
     return this.isWalkable(col, row);
   }
 
   /**
    * If start or target lies inside an inflated furniture/wall cell,
    * snap to the nearest walkable cell using Breadth-First Search.
+   * Returns null if no walkable cell is found within maxRadius cells.
    */
   findNearestWalkableCell(col, row) {
     if (this.isWalkable(col, row)) return { col, row };
@@ -95,19 +105,41 @@ export class IndoorPathfinder {
         }
       }
     }
-    return { col, row };
+    // Return null explicitly — do NOT return the blocked cell (H-01 fix)
+    return null;
   }
 
   /**
-   * Compute optimal 8-directional A* walking path on the floor plane
+   * Compute optimal 8-directional A* walking path on the floor plane.
+   * Returns [] if start or end is unreachable or out of bounds.
    * @returns {Array<{x: number, y: number, z: number}>} Array of 3D floor waypoints
    */
   findPath(startX, startZ, targetX, targetZ) {
     const rawStart = this.worldToGrid(startX, startZ);
     const rawEnd = this.worldToGrid(targetX, targetZ);
 
+    // Reject out-of-bounds destinations (C-04 fix)
+    if (rawStart.outOfBounds) {
+      console.warn('[Pathfinder] Start position is outside the navigation grid:', startX, startZ);
+      return [];
+    }
+    if (rawEnd.outOfBounds) {
+      console.warn('[Pathfinder] Target position is outside the navigation grid:', targetX, targetZ);
+      return [];
+    }
+
     const start = this.findNearestWalkableCell(rawStart.col, rawStart.row);
     const end = this.findNearestWalkableCell(rawEnd.col, rawEnd.row);
+
+    // Reject if no walkable cell exists near start or end (H-01 fix)
+    if (start === null) {
+      console.warn('[Pathfinder] No walkable cell near start position:', startX, startZ);
+      return [];
+    }
+    if (end === null) {
+      console.warn('[Pathfinder] No walkable cell near target position:', targetX, targetZ);
+      return [];
+    }
 
     const totalCells = this.cols * this.rows;
     const gScore = new Float32Array(totalCells).fill(Infinity);

@@ -25,6 +25,11 @@ import math
 import cv2
 import numpy as np
 
+try:
+    from .scene_schema import SCHEMA_VERSION, validate_scene_graph
+except ImportError:
+    from scene_schema import SCHEMA_VERSION, validate_scene_graph
+
 HFOV_DEG = 62.0
 CAM_HEIGHT_M = 1.40
 INIT_PITCH_DEG = 14.0  # phone is normally held tilted slightly down
@@ -461,30 +466,49 @@ def process_scan(S, payload: dict) -> dict:
     P = np.concatenate(pts_all).astype(np.float64)
     C = np.concatenate(col_all).astype(np.float64)
 
+    # Filter non-finite or extreme outlier coordinates before voxelization
+    valid_mask = np.isfinite(P).all(axis=1) & (np.abs(P).max(axis=1) < 500.0)
+    P, C = P[valid_mask], C[valid_mask]
+    if len(P) == 0:
+        raise ValueError("Reconstruction produced no valid finite 3D points.")
+
+    quality_warnings = []
+
     # Voxel fusion; voxels observed from only one frame are floaters -> dropped
     vs = 0.025
     keys = np.floor(P / vs).astype(np.int64)
     keys -= keys.min(axis=0)
     span = keys.max(axis=0) + 1
-    flat = (keys[:, 0] * span[1] + keys[:, 1]) * span[2] + keys[:, 2]
-    _, inv, cnt = np.unique(flat, return_inverse=True, return_counts=True)
+    # C-14 fix: guard against int64 overflow on large bounding boxes
+    if int(span[0]) * int(span[1]) * int(span[2]) < (1 << 62):
+        flat = (keys[:, 0] * span[1] + keys[:, 1]) * span[2] + keys[:, 2]
+        _, inv, cnt = np.unique(flat, return_inverse=True, return_counts=True)
+    else:
+        _, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
     inv = inv.ravel()
     nv = len(cnt)
     cf = cnt.astype(np.float64)
     Pm = np.stack([np.bincount(inv, P[:, k], nv) for k in range(3)], 1) / cf[:, None]
     Cm = np.stack([np.bincount(inv, C[:, k], nv) for k in range(3)], 1) / cf[:, None] / 255.0
     sel = cnt >= 2
-    if sel.sum() < 4000:
+    # H-03 fix: lower fallback threshold to 1000 and record quality warning
+    if sel.sum() < 1000:
         sel = np.ones(nv, dtype=bool)
+        quality_warnings.append("Low multi-view voxel density; single-frame points retained.")
     Pm, Cm, cf = Pm[sel], Cm[sel], cf[sel]
     if len(Pm) > 240000:
         top = np.argsort(-cf)[:240000]
         Pm, Cm = Pm[top], Cm[top]
 
-    # Geometric regularisation: level the map with the detected floor, snap floor/ceiling/walls
-    Pm, T = regularize_room(Pm)
-    sess.trajectory = [[round(float(v), 3) for v in T(np.array([p]))[0]] for p in sess.trajectory]
-    raw_dets = [{**d, **dict(zip(("x", "y", "z"), [float(v) for v in T(np.array([[d["x"], d["y"], d["z"]]]))[0]]))} for d in raw_dets]
+    # H-07 fix: skip room regularization on sparse point clouds (< 5000 pts)
+    if len(Pm) >= 5000:
+        Pm, T = regularize_room(Pm)
+        sess.trajectory = [[round(float(v), 3) for v in T(np.array([p]))[0]] for p in sess.trajectory]
+        raw_dets = [{**d, **dict(zip(("x", "y", "z"), [float(v) for v in T(np.array([[d["x"], d["y"], d["z"]]]))[0]]))} for d in raw_dets]
+        regularization_confidence = "applied"
+    else:
+        regularization_confidence = "skipped_sparse"
+        quality_warnings.append(f"Room regularization skipped ({len(Pm)} points < 5000 threshold).")
     n_pts = len(Pm)
 
     min_x, max_x = [round(float(np.percentile(Pm[:, 0], q)), 2) for q in (2, 98)]
@@ -492,6 +516,28 @@ def process_scan(S, payload: dict) -> dict:
     height_m = round(float(np.percentile(Pm[:, 1], 98)), 2)
     width_m = round(max(1.8, max_x - min_x), 2)
     depth_m = round(max(1.8, max_z - min_z), 2)
+
+    # C-08 fix: compute realistic coverage metrics instead of hardcoding 100%
+    # Angular coverage: spread of yaw angles across the trajectory
+    if len(sess.trajectory) >= 2:
+        yaws = []
+        for i in range(1, len(sess.trajectory)):
+            p0 = sess.trajectory[i - 1]
+            p1 = sess.trajectory[i]
+            dy = p1[0] - p0[0]
+            dz = p1[2] - p0[2]
+            if abs(dy) > 0.01 or abs(dz) > 0.01:
+                yaws.append(math.atan2(dy, dz))
+        angular_coverage_deg = round(min(360.0, math.degrees(max(yaws) - min(yaws))) if yaws else 0.0, 1)
+    else:
+        angular_coverage_deg = 0.0
+
+    # Scale confidence: fraction of frames that successfully estimated translation
+    scale_confidence = round(max(0.0, min(1.0, (sess.n - sess.skipped) / max(1, sess.n))), 3)
+    # Spatial coverage estimate: point cloud bounding area vs estimated room area
+    pc_area = width_m * depth_m
+    traj_area = max(0.1, (max_x - min_x) * (max_z - min_z)) if n_pts > 0 else 0.1
+    coverage_estimate = round(min(100.0, 100.0 * traj_area / max(1.0, pc_area)), 1)
 
     # Cluster detections: need >=2 sightings of the same object, positions averaged
     clusters = []
@@ -529,8 +575,11 @@ def process_scan(S, payload: dict) -> dict:
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
     last = sess.trajectory[-1] if sess.trajectory else [0, CAM_HEIGHT_M, 0]
-    return {
+    scene_graph = {
+        "schema_version": SCHEMA_VERSION,
         "status": "ok",
+        "coordinate_system": "right-handed",
+        "units": "meters",
         "engine": "Monocular RGB-D SLAM (Essential-matrix VO + affine-locked MiDaS depth + multi-view voxel fusion)",
         "processing_time_sec": elapsed,
         "keyframe_count": n_in,
@@ -554,8 +603,17 @@ def process_scan(S, payload: dict) -> dict:
             "width_m": width_m, "depth_m": depth_m, "height_m": height_m,
             "floor_area_m2": round(width_m * depth_m, 1),
             "min_x": min_x, "max_x": max_x, "min_z": min_z, "max_z": max_z,
-            "angular_coverage_deg": 360.0,
-            "coverage_percent": 100.0,
+            "angular_coverage_deg": angular_coverage_deg,
+            "coverage_percent": coverage_estimate,
+        },
+        "quality": {
+            "tracking_success_rate": scale_confidence,
+            "tracking_skipped_frames": sess.skipped,
+            "coverage_estimate": coverage_estimate,
+            "scale_confidence": scale_confidence,
+            "depth_confidence": "relative_assumed",  # C-09: MiDaS depth is relative, not independently metric
+            "regularization_confidence": regularization_confidence,
+            "warnings": quality_warnings,
         },
         "gaussian_splats": {
             "count": n_pts,
@@ -568,3 +626,7 @@ def process_scan(S, payload: dict) -> dict:
         "obstacles": obstacles,
         "pois": pois,
     }
+    valid, errs = validate_scene_graph(scene_graph)
+    if not valid:
+        raise ValueError(f"Generated scene graph failed schema validation: {'; '.join(errs)}")
+    return scene_graph

@@ -153,6 +153,20 @@ export class LiveGuidedScanner {
   _initSlam3DViewport() {
     if (!this.mapContainer) return;
 
+    // H-04 fix: dispose previous Three.js scene resources on re-init/reset
+    if (this.slamScene) {
+      this.slamScene.traverse((obj) => {
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+          else obj.material.dispose();
+        }
+      });
+    }
+    if (this.slamControls) {
+      this.slamControls.dispose();
+    }
+
     const width = Math.max(320, this.mapContainer.clientWidth || window.innerWidth);
     const height = Math.max(220, this.mapContainer.clientHeight || Math.round(window.innerHeight * 0.54));
 
@@ -221,13 +235,19 @@ export class LiveGuidedScanner {
     this.frustumGroup = this._createCameraFrustumVisual();
     this.slamScene.add(this.frustumGroup);
 
-    // 3. Cyan 3D Camera Trajectory Line (`0x38bdf8`)
+    // 3. Cyan 3D Camera Trajectory Line (`0x38bdf8`) using reusable DynamicDrawUsage buffer (M-02 fix)
+    const MAX_TRAJ_POINTS = 2048;
+    const trajPositions = new Float32Array(MAX_TRAJ_POINTS * 3);
     const trajGeom = new THREE.BufferGeometry();
-    trajGeom.setFromPoints([this.camPos.clone(), this.camPos.clone()]);
+    const trajAttr = new THREE.BufferAttribute(trajPositions, 3);
+    trajAttr.setUsage(THREE.DynamicDrawUsage);
+    trajGeom.setAttribute('position', trajAttr);
+    trajGeom.setDrawRange(0, 0);
     const trajMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, linewidth: 2 });
     this.trajectoryLine = new THREE.Line(trajGeom, trajMat);
     this.trajectoryLine.frustumCulled = false;
     this.slamScene.add(this.trajectoryLine);
+    this._updateTrajectoryLine();
   }
 
   _createCameraFrustumVisual() {
@@ -382,6 +402,22 @@ export class LiveGuidedScanner {
     this._initDefaultEnvelopeDepth();
   }
 
+  _updateTrajectoryLine() {
+    if (!this.trajectoryLine) return;
+    const attr = this.trajectoryLine.geometry.getAttribute('position');
+    if (!attr) return;
+    const maxPts = Math.floor(attr.array.length / 3);
+    const count = Math.min(this.trajectoryPoints.length, maxPts);
+    for (let i = 0; i < count; i++) {
+      const pt = this.trajectoryPoints[i];
+      attr.array[i * 3] = pt.x;
+      attr.array[i * 3 + 1] = pt.y;
+      attr.array[i * 3 + 2] = pt.z;
+    }
+    attr.needsUpdate = true;
+    this.trajectoryLine.geometry.setDrawRange(0, count >= 2 ? count : 0);
+  }
+
   _advanceCameraPose(dx, dz, dYaw) {
     const dist = Math.hypot(dx, dz);
     this.camPos.x += dx;
@@ -392,10 +428,7 @@ export class LiveGuidedScanner {
     const lastPt = this.trajectoryPoints[this.trajectoryPoints.length - 1];
     if (!lastPt || lastPt.distanceTo(this.camPos) > 0.04) {
       this.trajectoryPoints.push(this.camPos.clone());
-      if (this.trajectoryLine && this.trajectoryPoints.length >= 2) {
-        this.trajectoryLine.geometry.dispose();
-        this.trajectoryLine.geometry = new THREE.BufferGeometry().setFromPoints(this.trajectoryPoints);
-      }
+      this._updateTrajectoryLine();
     }
   }
 
@@ -569,9 +602,19 @@ export class LiveGuidedScanner {
           if (Array.isArray(data.points_xyz) && data.points_xyz.length > 0) {
             this._ingestWorldPoints(data.points_xyz, data.colors_rgb);
             this.hasBackendDepth = true;
+            if (this.sectorCountEl) {
+              this.sectorCountEl.textContent = 'Scanning ✓';
+            }
+          } else {
+            // Tracking successful but no new points this frame
+            if (this.sectorCountEl) {
+              this.sectorCountEl.textContent = 'Tracking (no depth)';
+            }
           }
-          if (this.sectorCountEl) {
-            this.sectorCountEl.textContent = 'Scanning';
+          if (this.sectorCountEl && !data.points_xyz?.length) {
+            // already set above
+          } else if (!this.sectorCountEl) {
+            // element absent, ignore
           }
           if (Array.isArray(data.detections)) {
             this._integrateDetections(data.detections);
@@ -597,10 +640,7 @@ export class LiveGuidedScanner {
     const lastPt = this.trajectoryPoints[this.trajectoryPoints.length - 1];
     if (!lastPt || lastPt.distanceTo(this.camPos) > 0.04) {
       this.trajectoryPoints.push(this.camPos.clone());
-      if (this.trajectoryLine && this.trajectoryPoints.length >= 2) {
-        this.trajectoryLine.geometry.dispose();
-        this.trajectoryLine.geometry = new THREE.BufferGeometry().setFromPoints(this.trajectoryPoints);
-      }
+      this._updateTrajectoryLine();
     }
   }
 
@@ -789,15 +829,27 @@ export class LiveGuidedScanner {
     if (this.timeValEl) {
       this.timeValEl.textContent = `${elapsedSec.toFixed(1)} s`;
     }
+
+    // C-06 fix: multi-indicator progress instead of misleading point-count %
+    // Show distance-based coverage estimate + tracking status separately
+    const distM = this.distanceTravelled;
+    const ptCount = this.pointCount;
+    const bbArea = Math.max(0, (this.maxX - this.minX) * (this.maxZ - this.minZ));
+    const areaEst = bbArea.toFixed(1);
+
     if (this.pointsValEl) {
-      this.pointsValEl.textContent = `${Math.min(100, Math.round((this.pointCount / SCAN_TARGET_POINTS) * 100))}%`;
+      // Show actual point count, not a fake % that maxes out without coverage
+      this.pointsValEl.textContent = ptCount.toLocaleString();
     }
     const fillEl = document.getElementById('scan-progress-fill');
     if (fillEl) {
-      fillEl.style.width = `${Math.min(100, (this.pointCount / SCAN_TARGET_POINTS) * 100)}%`;
+      // Progress bar now represents estimated spatial coverage (distance walked)
+      // 5m of walking roughly covers a small room; cap at 95% (never 100% until user confirms)
+      const coveragePct = Math.min(95, (distM / 5.0) * 100);
+      fillEl.style.width = `${coveragePct}%`;
     }
     if (this.distValEl) {
-      this.distValEl.textContent = `${this.distanceTravelled.toFixed(1)} m`;
+      this.distValEl.textContent = `${distM.toFixed(1)} m`;
     }
     if (this.egoTimerEl) {
       const mins = Math.floor(elapsedSec / 60);
@@ -818,8 +870,20 @@ export class LiveGuidedScanner {
   }
 
   async finishAndBuild3D() {
-    if (this.pointCount < 1000) {
-      this.onStatus('Not enough of the room is mapped yet — keep scanning a few more seconds.');
+    // C-07 fix: enforce meaningful minimum thresholds
+    if (this.pointCount < 2000) {
+      this.onStatus('Not enough data yet — scan more of the room (walk around, cover walls and floor).');
+      return;
+    }
+
+    const extentW = this.maxX - this.minX;
+    const extentD = this.maxZ - this.minZ;
+    if (extentW < 1.0 || extentD < 1.0) {
+      this.onStatus('Room extent too small — walk further away from walls and cover more area.');
+      return;
+    }
+    if (this.distanceTravelled < 0.5) {
+      this.onStatus('Camera has not moved enough — walk around the room slowly while scanning.');
       return;
     }
 

@@ -10,7 +10,7 @@
     "dev:https": "VITE_HTTPS=true vite --host",
     "build": "vite build",
     "preview": "vite preview --host",
-    "reconstruct": "python pipeline/reconstruct.py --input test/sample_home_walkthrough.mp4 --output test/reconstructed_output"
+    "reconstruct": "python pipeline/reconstruct.py --input public/test/sample_home_walkthrough.mp4 --output public/test/reconstructed_output"
   },
   "dependencies": {
     "three": "^0.170.0"

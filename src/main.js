@@ -24,6 +24,10 @@ import {
 import { ARNavigationController } from './arNavigation.js';
 import { LiveGuidedScanner } from './liveScanner.js';
 import { buildFinalized3DScene } from './semantic3DBuilder.js';
+import { validateSceneGraph, isSceneUsable } from './types/sceneSchema.js';
+
+// --- Configurable API base URL (set VITE_API_BASE_URL env var for production backend) ---
+const API_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
 
 // --- 1. Initialize 3D Scene, Camera & Renderer ---
 const container = document.getElementById('canvas-container');
@@ -140,7 +144,13 @@ const poiDomMarkers = new Map();
 
 function rebuildPoiVisuals() {
   while (poiMeshGroup.children.length > 0) {
-    poiMeshGroup.remove(poiMeshGroup.children[0]);
+    const child = poiMeshGroup.children[0];
+    if (child.geometry) child.geometry.dispose();
+    if (child.material) {
+      if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+      else child.material.dispose();
+    }
+    poiMeshGroup.remove(child);
   }
   labelsContainer.innerHTML = '';
   poiDomMarkers.clear();
@@ -301,7 +311,11 @@ function teleportToPoi(poiId) {
   if (!target) return;
 
   const cell = pathfinder.worldToGrid(target.x, target.z + 1.2);
-  const safeCell = pathfinder.findNearestWalkableCell(cell.col, cell.row);
+  const safeCell = !cell.outOfBounds ? pathfinder.findNearestWalkableCell(cell.col, cell.row) : null;
+  if (!safeCell) {
+    showToast(`⚠️ Cannot teleport to "${target.name}" — destination is outside walkable area.`);
+    return;
+  }
   const safeWorld = pathfinder.gridToWorld(safeCell.col, safeCell.row);
 
   playerPos.set(safeWorld.x, EYE_HEIGHT, safeWorld.z);
@@ -325,16 +339,43 @@ function teleportToPoi(poiId) {
 }
 
 // --- 8. Apply Finalized AI Scene Graph from Backend (`pipeline/server.py`) ---
-async function applyAiReconstructedSceneGraph(sceneGraph) {
+async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
+  // Validate scene before doing anything
+  const validation = validateSceneGraph(sceneGraph);
+  if (!validation.valid) {
+    showToast(`❌ Scene data invalid: ${validation.errors[0]}`);
+    console.error('[Scene] Validation errors:', validation.errors);
+    return;
+  }
+  if (!isSceneUsable(sceneGraph)) {
+    showToast('❌ Reconstruction has insufficient data (too few points or room too small).');
+    return;
+  }
+
   clearNavigationPath();
   if (currentModelGroup) {
     scene.remove(currentModelGroup);
   }
 
+  const dims = sceneGraph.room_dimensions;
+
+  // Resize pathfinder to match reconstructed room dimensions (C-05 fix)
+  const padM = 2.0; // padding around room bounds
+  const roomW = Math.max(5, (dims.max_x - dims.min_x) + padM * 2);
+  const roomD = Math.max(5, (dims.max_z - dims.min_z) + padM * 2);
+  const newPathfinder = new IndoorPathfinder(roomW, roomD, 0.25);
+  // Transfer pathfinder reference (pathfinder is module-scoped, re-assign)
+  pathfinder.widthMeters = newPathfinder.widthMeters;
+  pathfinder.depthMeters = newPathfinder.depthMeters;
+  pathfinder.cellSize = newPathfinder.cellSize;
+  pathfinder.cols = newPathfinder.cols;
+  pathfinder.rows = newPathfinder.rows;
+  pathfinder.grid = newPathfinder.grid;
+  pathfinder.obstacles = [];
+
   const built = await buildFinalized3DScene(sceneGraph, scene, pathfinder);
   currentModelGroup = built.rootGroup;
   interactableMeshes = built.interactableMeshes;
-  const dims = built.roomDimensions;
 
   if (Array.isArray(sceneGraph.pois) && sceneGraph.pois.length > 0) {
     pois = sceneGraph.pois.map((p, idx) => ({
@@ -371,15 +412,17 @@ async function applyAiReconstructedSceneGraph(sceneGraph) {
     0;
   const distTravelled = sceneGraph.slam_telemetry?.distance_travelled_m ?? 0;
   const subtitleEl = document.querySelector('.subtitle');
+  const sampleTag = isSample ? ' [SAMPLE]' : '';
   if (subtitleEl && dims) {
     subtitleEl.textContent =
-      `✨ 3D map • ${distTravelled.toFixed(1)}m walked • ${dims.width_m}m × ${dims.depth_m}m (${dims.floor_area_m2} m²)`;
+      `✨${sampleTag} 3D map • ${distTravelled.toFixed(1)}m walked • ${dims.width_m}m × ${dims.depth_m}m (${dims.floor_area_m2} m²)`;
   }
 
   rebuildPoiVisuals();
 
+  const sampleNote = isSample ? ' (pre-built sample scene)' : '';
   showToast(
-    `✨ 3D room map ready! (${distTravelled.toFixed(1)}m walked, ${dims.width_m}m × ${dims.depth_m}m).`
+    `✨ 3D room map ready${sampleNote}! (${distTravelled.toFixed(1)}m walked, ${dims.width_m}m × ${dims.depth_m}m).`
   );
 }
 
@@ -413,8 +456,31 @@ document.getElementById('btn-close-video-recon').addEventListener('click', () =>
 });
 
 document.getElementById('btn-load-sample-test-scan')?.addEventListener('click', async () => {
-  // Placeholder: the previous sample scan was generated from a synthetic (fake) video and was removed.
-  showToast('Demo scan not available yet — upload a real room video with the file picker above.');
+  showToast('⏳ Loading sample reconstruction…');
+  try {
+    const resp = await fetch('./test/slam_scene.json');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} — sample scene file not found`);
+    const sceneGraph = await resp.json();
+
+    // Validate before rendering
+    const { valid, errors } = validateSceneGraph(sceneGraph);
+    if (!valid) {
+      showToast(`❌ Sample scene invalid: ${errors[0]}`);
+      console.error('[Sample] Validation errors:', errors);
+      return;
+    }
+    if (!isSceneUsable(sceneGraph)) {
+      showToast('❌ Sample scene has insufficient data to display.');
+      return;
+    }
+
+    videoReconDialog.close();
+    await applyAiReconstructedSceneGraph(sceneGraph, /* isSample */ true);
+    showToast('✅ Sample reconstruction loaded! This is a pre-built example scene.');
+  } catch (err) {
+    showToast(`❌ Could not load sample scene: ${err.message}`);
+    console.error('[Sample] Load error:', err);
+  }
 });
 
 videoFileInput.addEventListener('change', async (e) => {
@@ -478,15 +544,17 @@ videoFileInput.addEventListener('change', async (e) => {
     URL.revokeObjectURL(url);
 
     let pollInFlight = false;
+    let pollFailures = 0;
     const pollTimer = setInterval(async () => {
       if (pollInFlight) return;
       pollInFlight = true;
       try {
-        const pr = await fetch('/api/progress', {
+        const pr = await fetch(`${API_BASE}/api/progress`, {
           priority: 'low',
           signal: AbortSignal.timeout(1800)
         });
         if (pr.ok) {
+          pollFailures = 0;
           const st = await pr.json();
           if (st.fallback) {
             clearInterval(pollTimer);
@@ -498,8 +566,11 @@ videoFileInput.addEventListener('change', async (e) => {
           reconMetricsSummary.textContent = st.detail || '';
         }
       } catch {
-        // Stop overlapping background progress polls if backend is unreachable
-        clearInterval(pollTimer);
+        // Stop overlapping background progress polls after 3 consecutive failures
+        pollFailures += 1;
+        if (pollFailures >= 3) {
+          clearInterval(pollTimer);
+        }
       } finally {
         pollInFlight = false;
       }
@@ -507,7 +578,7 @@ videoFileInput.addEventListener('change', async (e) => {
 
     let resp;
     try {
-      resp = await fetch('/api/reconstruct-scan', {
+      resp = await fetch(`${API_BASE}/api/reconstruct-scan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -516,9 +587,10 @@ videoFileInput.addEventListener('change', async (e) => {
           measure_angles_from_optical_flow: true
         })
       });
-    } catch {
+    } catch (networkErr) {
       clearInterval(pollTimer);
-      videoReconDialog.close();
+      reconStageText.textContent = '⚠️ Backend unavailable — trying in-browser reconstruction…';
+      reconProgressBox.classList.remove('hidden');
       await liveScanner.startWithVideoFile(file);
       return;
     }
@@ -534,8 +606,23 @@ videoFileInput.addEventListener('change', async (e) => {
     }
 
     const sceneGraph = await resp.json();
+
+    // Validate scene before rendering (H-08 fix)
+    const validation = validateSceneGraph(sceneGraph);
+    if (!validation.valid) {
+      reconStageText.textContent = `❌ Invalid scene data: ${validation.errors[0]}`;
+      showToast(`❌ Scene validation failed: ${validation.errors[0]}`);
+      console.error('[Reconstruction] Validation errors:', validation.errors);
+      return;
+    }
+    if (!isSceneUsable(sceneGraph)) {
+      reconStageText.textContent = '❌ Reconstruction produced insufficient data. Try scanning more of the room.';
+      showToast('❌ Reconstruction too sparse. Film slowly and cover more of the room.');
+      return;
+    }
+
     const dims = sceneGraph.room_dimensions;
-    const splats = sceneGraph.gaussian_splat_count || 0;
+    const splats = sceneGraph.gaussian_splat_count || sceneGraph.gaussian_splats?.count || 0;
     reconProgressFill.style.width = '100%';
     reconStageText.textContent = '✅ 3D map ready!';
     reconMetricsSummary.textContent =
@@ -881,6 +968,7 @@ document.getElementById('model-file-input').addEventListener('change', (e) => {
   if (ext === 'glb' || ext === 'gltf') {
     const loader = new GLTFLoader();
     loader.load(url, (gltf) => {
+      URL.revokeObjectURL(url); // H-05 fix: release object URL after load
       scene.remove(currentModelGroup);
       currentModelGroup = gltf.scene;
 

@@ -164,6 +164,7 @@ function createSlamTrajectoryAndFrustumGroup(slamTelemetry) {
 
 /**
  * Builds the finalized 3D Solid Surface + Overlapping Surfel SLAM Scene.
+ * Validates room_dimensions before rendering. Never uses fabricated fallback dims.
  */
 export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   const rootGroup = new THREE.Group();
@@ -172,18 +173,13 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
 
   pathfinder.clearObstacles();
 
-  const dims = sceneGraph.room_dimensions || {
-    width_m: 3.6,
-    depth_m: 3.2,
-    height_m: 2.65,
-    floor_area_m2: 11.5,
-    min_x: -1.8,
-    max_x: 1.8,
-    min_z: -1.6,
-    max_z: 1.6,
-    angular_coverage_deg: 58,
-    coverage_percent: 100
-  };
+  // C-11 fix: reject fabricated fallback dims — require real room_dimensions
+  const dims = sceneGraph.room_dimensions;
+  if (!dims || typeof dims.width_m !== 'number' || typeof dims.depth_m !== 'number') {
+    console.error('[3DBuilder] Missing or invalid room_dimensions — cannot build scene');
+    scene.add(rootGroup);
+    return { rootGroup, interactableMeshes, roomDimensions: dims || {} };
+  }
 
   const cx = (dims.min_x + dims.max_x) / 2;
   const cz = (dims.min_z + dims.max_z) / 2;
@@ -261,15 +257,23 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   }
 
   // 5. Register Scanned 3D Obstacles in A* Pathfinder
+  // H-06 fix: only furniture-class objects become navigation obstacles
+  const NAVIGATION_OBSTACLES = new Set([
+    'couch', 'chair', 'bed', 'dining table', 'refrigerator', 'potted plant'
+  ]);
+
   for (const obs of sceneGraph.obstacles || []) {
-    pathfinder.addObstacleBox(
-      obs.x - 0.32,
-      obs.z - 0.32,
-      obs.x + 0.32,
-      obs.z + 0.32,
-      0.16,
-      obs.label || obs.class_name
-    );
+    const isPhysicalObstacle = !obs.class_name || NAVIGATION_OBSTACLES.has(obs.class_name);
+    if (isPhysicalObstacle) {
+      pathfinder.addObstacleBox(
+        obs.x - 0.32,
+        obs.z - 0.32,
+        obs.x + 0.32,
+        obs.z + 0.32,
+        0.16,
+        obs.label || obs.class_name
+      );
+    }
   }
 
   scene.add(rootGroup);

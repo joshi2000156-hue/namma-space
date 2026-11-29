@@ -1,0 +1,128 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { IndoorPathfinder } from '../src/pathfinding.js';
+import { validateSceneGraph, isSceneUsable, countNonFinitePositions } from '../src/types/sceneSchema.js';
+
+test('1. Straight path on empty grid', () => {
+  const pf = new IndoorPathfinder(10, 10, 0.25);
+  const path = pf.findPath(-3, 0, 3, 0);
+  assert.ok(path.length >= 2);
+  assert.ok(Math.abs(path[0].x - (-3)) < 0.3);
+  assert.ok(Math.abs(path[path.length - 1].x - 3) < 0.3);
+});
+
+test('2. Path around a single obstacle', () => {
+  const pf = new IndoorPathfinder(12, 12, 0.25);
+  pf.addObstacleBox(-0.5, -1.5, 0.5, 1.5, 0.25, 'Wall');
+  const path = pf.findPath(-3, 0, 3, 0);
+  assert.ok(path.length >= 3);
+  // Every waypoint must be walkable
+  for (const wp of path) {
+    assert.equal(pf.isWorldPointWalkable(wp.x, wp.z), true);
+  }
+});
+
+test('3. Path around multiple obstacles', () => {
+  const pf = new IndoorPathfinder(16, 12, 0.25);
+  pf.addObstacleBox(-2, -3, -1, 2, 0.2, 'Wall1');
+  pf.addObstacleBox(1, -2, 2, 3, 0.2, 'Wall2');
+  const path = pf.findPath(-5, 0, 5, 0);
+  assert.ok(path.length >= 3);
+  for (const wp of path) {
+    assert.equal(pf.isWorldPointWalkable(wp.x, wp.z), true);
+  }
+});
+
+test('4. Blocked destination with no nearby walkable cell returns []', () => {
+  const pf = new IndoorPathfinder(10, 10, 0.5);
+  // Fill entire grid as occupied
+  pf.grid.fill(1);
+  const path = pf.findPath(-2, -2, 2, 2);
+  assert.deepEqual(path, []);
+});
+
+test('5. Blocked start with no nearby walkable cell returns []', () => {
+  const pf = new IndoorPathfinder(30, 30, 0.5);
+  pf.grid.fill(1);
+  // Leave only far corner walkable (> 25 cells away from center)
+  pf.grid[0] = 0;
+  const path = pf.findPath(12, 12, -14.75, -14.75);
+  assert.deepEqual(path, []);
+});
+
+test('6. Out-of-bounds destination is rejected', () => {
+  const pf = new IndoorPathfinder(10, 10, 0.25);
+  assert.deepEqual(pf.findPath(0, 0, 100, 100), []);
+  assert.deepEqual(pf.findPath(-50, 0, 0, 0), []);
+  assert.equal(pf.worldToGrid(100, 0).outOfBounds, true);
+  assert.equal(pf.isWorldPointWalkable(100, 0), false);
+});
+
+test('7. Sealed room (no available route) returns []', () => {
+  const pf = new IndoorPathfinder(10, 10, 0.25);
+  // Full vertical wall dividing left and right halves
+  pf.addObstacleBox(-0.3, -5, 0.3, 5, 0.25, 'Divider');
+  const path = pf.findPath(-3, 0, 3, 0);
+  assert.deepEqual(path, []);
+});
+
+test('8. Diagonal corner cutting is prevented', () => {
+  const pf = new IndoorPathfinder(2, 2, 1.0);
+  // 2x2 grid. Block (1, 0) and (0, 1) so the only way from (0,0) to (1,1) would be diagonal corner cutting
+  pf.grid[0 * pf.cols + 1] = 1;
+  pf.grid[1 * pf.cols + 0] = 1;
+  const path = pf.findPath(-0.5, -0.5, 0.5, 0.5);
+  assert.deepEqual(path, []);
+});
+
+test('9. Different grid resolutions & non-square environments', () => {
+  const pf = new IndoorPathfinder(20, 8, 0.5);
+  assert.equal(pf.cols, 40);
+  assert.equal(pf.rows, 16);
+  const path = pf.findPath(-8, -2, 8, 2);
+  assert.ok(path.length >= 2);
+});
+
+test('10. UNKNOWN cells (state 2) are non-traversable', () => {
+  const pf = new IndoorPathfinder(6, 6, 0.5);
+  // Mark a vertical band of UNKNOWN cells
+  const midCol = Math.floor(pf.cols / 2);
+  for (let r = 0; r < pf.rows; r++) {
+    pf.grid[r * pf.cols + midCol] = 2;
+  }
+  const path = pf.findPath(-2, 0, 2, 0);
+  assert.deepEqual(path, []);
+});
+
+test('11. findNearestWalkableCell returns null when no cell exists', () => {
+  const pf = new IndoorPathfinder(4, 4, 0.5);
+  pf.grid.fill(1);
+  assert.equal(pf.findNearestWalkableCell(4, 4), null);
+});
+
+test('12. Scene schema validation rejects malformed scenes and accepts valid ones', () => {
+  assert.equal(validateSceneGraph(null).valid, false);
+  assert.equal(validateSceneGraph({ status: 'error' }).valid, false);
+
+  const validScene = {
+    status: 'ok',
+    room_dimensions: {
+      width_m: 4.5,
+      depth_m: 3.8,
+      height_m: 2.6,
+      min_x: -2.25,
+      max_x: 2.25,
+      min_z: -1.9,
+      max_z: 1.9
+    },
+    gaussian_splats: {
+      count: 2,
+      positions: [0, 0, 0, 1, 1, 1],
+      colors: [0.5, 0.5, 0.5, 0.8, 0.8, 0.8]
+    }
+  };
+  assert.equal(validateSceneGraph(validScene).valid, true);
+  assert.equal(countNonFinitePositions(validScene.gaussian_splats), 0);
+  // Too few splats -> not usable
+  assert.equal(isSceneUsable(validScene), false);
+});

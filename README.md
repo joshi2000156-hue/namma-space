@@ -1,129 +1,110 @@
-# Namma Space 🌐🏢
-**End-to-End 3D Indoor Reconstruction (Split-Screen RGB-D SLAM), Free-Roaming Web Viewer, Spatial POI Search & Obstacle-Aware Navigation Engine**  
-*Built for Techfest 2026-27 (IIT Bombay) — Round 1: 3D Reconstruction & Roaming*
+# Namma Space
+
+Interactive indoor digital twin and spatial navigation platform built with **Three.js + Vite** (frontend) and **Python + OpenCV + MiDaS + YOLOv8** (reconstruction backend).
 
 ---
 
-## 📋 Round 1 Competition Deliverables Checklist
+## 1. What Namma Space Does
 
-| Round 1 Deliverable | Location in Repository | Description |
-| :--- | :--- | :--- |
-| **1. Technical Abstract PDF (Max 5 Pages)** | [`docs/Technical_Abstract_and_SOP.pdf`](docs/Technical_Abstract_and_SOP.pdf) & [`docs/Technical_Abstract_and_SOP.md`](docs/Technical_Abstract_and_SOP.md) | System architecture, Gravity-Aligned `MiDaS_small` + KLT Optical Flow RGB-D SLAM pipeline design, 4-Stage Capture SOP, and technical approach. |
-| **2. Proof of Concept & Web Viewer Link** | [`docs/Proof_of_Concept_and_Web_Viewer_Link.pdf`](docs/Proof_of_Concept_and_Web_Viewer_Link.pdf) & [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) | Working WebGL 3D Viewer link allowing 60 FPS free-roaming (`WASD` + Mouse Look + Orbit + Touch D-Pad) and 1-click loading of the `test/` scan. |
-| **3. Code Repository & `test/` Sample Data** | [`pipeline/reconstruct.py`](pipeline/reconstruct.py), [`pipeline/server.py`](pipeline/server.py), [`test/`](test/) | Complete setup instructions + sample indoor video (`test/sample_home_walkthrough.mp4`) and reconstructed `.PLY` / `.JSON` outputs inside `test/`. |
-
----
-
-## ✨ Key Capabilities
-
-1. **Split-Screen Live RGB-D SLAM (`SLAM | map + trajectory` + `ego` Camera) (`src/liveScanner.js` & `pipeline/server.py`):**
-   - **Top Viewport (`SLAM | map + trajectory`):** Real-time Three.js 3D SLAM viewport rendering up to **450,000 crisp 3D colored map points**, a **White 3D Wireframe Camera Frustum Pyramid + Pink Optical Center Dot**, and a **Cyan 3D Camera Trajectory Line** (`m travelled`).
-   - **Bottom Viewport (`ego`):** Live camera stream (or recorded video playback) with real-time KLT optical-flow visual odometry + `DeviceOrientation` pose tracking.
-   - **Hold-to-Densify Progressive Refinement:** Uses Golden-Ratio Halton sub-pixel ray jittering + continuous `POST /api/slam-depth` (`MiDaS_small` + Gravity-Aligned Pinhole Floor-Wall Envelope + `YOLOv8n`) so holding the camera longer on any object or wall continuously increases 3D point density and sharpness.
-
-2. **Automated Smartphone Video SOP Audit & CLI 3D Reconstruction (`pipeline/reconstruct.py`):**
-   - Audits input videos against our **Standard Operating Procedure (SOP)** using **Variance of Laplacian** ($\text{Var}(\nabla^2 I)$) to reject motion-blurred frames and compute an **SOP Capture Health Score (0–100%)**.
-   - Exports standard **ASCII `.PLY` 3D point clouds** (`reconstructed_scene.ply`), **WebGL SLAM Scene Graphs** (`slam_scene.json`), and **2D Floor Occupancy Grids** (`occupancy_grid.json`).
-
-3. **Zero-Install Free-Roaming 3D Web Viewer & A\* Pathfinding (`src/main.js`, `src/pathfinding.js`):**
-   - Fluid **First-Person Free-Roaming (`WASD` + Mouse PointerLock + `Shift` Sprint + Mobile Touch D-Pad)** with sliding wall/obstacle collision detection, plus **3D Orbit Overview**.
-   - **Click-to-Tag 3D Raycast POIs**, instant search (`/`), **8-Directional A\* Floor Pathfinding** around obstacles, **Auto-Walk**, and **Live Mobile AR Camera Navigation**.
+- **3D Indoor Visualization & Free-Roaming**: 60 FPS WebGL viewer supporting Orbit, First-Person Walkthrough (`WASD` + mouse look + mobile touch D-pad), and 2D NavMesh Radar.
+- **Live Camera SLAM & Video-to-3D Reconstruction**: Reconstructs indoor scenes from live camera feeds (`/api/slam-depth`) or uploaded walkthrough videos (`/api/reconstruct-scan`) using KLT optical flow, Essential-matrix visual odometry, affine-locked `MiDaS_small` depth, voxel fusion, and `YOLOv8n` object detection.
+- **Obstacle-Aware Indoor Navigation**: 0.25 m 2D occupancy grid (`FREE`, `OCCUPIED`, `UNKNOWN`) with 8-directional A* pathfinding, line-of-sight smoothing, POI search (`/`), click-to-tag 3D POIs, and mobile AR navigation.
+- **Sandbox & Sample Modes**: Includes a procedural sandbox office environment on startup and a pre-built sample reconstruction (`public/test/slam_scene.json`) that works even without a Python backend.
 
 ---
 
-## 🚀 Quick Start Instructions
+## 2. Architecture Overview
 
-### Step 1: Clone & Install Dependencies
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module dependency map, coordinate conventions (right-handed, Y-up, meters), and data flow.  
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for GitHub Pages and production backend hosting.  
+See [`docs/ROUND2_ENGINEERING_AUDIT.md`](docs/ROUND2_ENGINEERING_AUDIT.md) for the Round 2 engineering audit.
 
-Prerequisites: **Node.js (v18+)** and **Python (3.10+)**.
+---
+
+## 3. Installation
+
+Prerequisites: **Node.js 18+** and **Python 3.10+**.
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/<YOUR-GITHUB-USERNAME>/namma-space.git
-cd namma-space
+# Install frontend dependencies
+npm ci
 
-# 2. Install frontend dependencies (Three.js + Vite)
-npm install
-
-# 3. Install Python AI & Computer Vision dependencies (OpenCV, NumPy, PyTorch, MiDaS, YOLOv8)
+# Install Python AI & CV dependencies
 pip install -r pipeline/requirements.txt
 ```
 
-### Step 2: Reconstruct the 3D Model from Sample Data in `test/`
+---
 
-Run our automated SOP Audit & 3D RGB-D SLAM Reconstruction CLI on the included sample indoor video (`test/sample_home_walkthrough.mp4`):
-
-```bash
-python pipeline/reconstruct.py --input test/sample_home_walkthrough.mp4 --output test/reconstructed_output
-```
-
-- Or run on your own recorded home/room smartphone video (`.mp4`, `.mov`, `.webm`):
-  ```bash
-  python pipeline/reconstruct.py --input path/to/your_room_video.mp4 --output test/reconstructed_output
-  ```
-- **Generated Outputs inside `test/reconstructed_output/`:**
-  - `reconstructed_scene.ply` / `sample_reconstructed_room.ply` — Standard 3D colored point cloud (`56,681` points) loadable in the Web Viewer, MeshLab, or Blender.
-  - `slam_scene.json` — Complete 3D SLAM Map + Trajectory + YOLOv8 3D POIs scene graph.
-  - `occupancy_grid.json` — 0.25m 2D walkable floor occupancy grid.
-  - `sop_reconstruction_report.json` — Quantitative SOP sharpness & trajectory audit report.
-
-### Step 3: Launch the Interactive Free-Roaming 3D Web Viewer
+## 4. Running Frontend & Python Backend (Local Development)
 
 ```bash
 npm run dev
 ```
 
-*(Note: `npm run dev` automatically starts both the **Vite 3D Web Viewer** at **`http://localhost:5173`** and the **Python `MiDaS + YOLOv8` SLAM Backend** at **`http://127.0.0.1:8000`**!)*
+`npm run dev` starts:
+- **Vite Frontend**: `http://localhost:5173` (proxies `/api/*` to `http://127.0.0.1:8000`)
+- **Python AI Backend**: `python pipeline/server.py` listening on `127.0.0.1:8000` (override with `HOST` and `PORT` env vars)
 
-- Open **`http://localhost:5173`** in your browser:
-  - **Free-Roam:** Press `W`/`A`/`S`/`D` or click **`🚶 First-Person Walk`** to walk through the 3D space, or drag with your mouse to orbit.
-  - **Load `test/` Reconstructed Home Scan:** Click **`🎥 Video → 3D`** → **`🏠 Load Sample Home Scan (test/)`** (or click **`📂 Load .GLB/.PLY`** and select `test/reconstructed_output/reconstructed_scene.ply`).
-  - **Live Split-Screen SLAM Scan:** Click **`📹 Live 3D Scan`** to open the live Split-Screen `SLAM | map + trajectory` (top) + `ego` camera (bottom) scanner.
-
----
-
-## 🌐 Hosting the Web Viewer Link on GitHub Pages (Zero Config)
-
-This repository includes an automated GitHub Actions workflow ([`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml)) and pre-bundled `public/test/` sample scan assets:
-1. Push this repository to GitHub (`main` or `master` branch).
-2. In your GitHub repository, go to **Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.
-3. GitHub Actions will automatically build and publish your live Free-Roaming 3D Web Viewer at:
-   **`https://<YOUR-GITHUB-USERNAME>.github.io/<REPO-NAME>/`**
-
----
-
-## 📁 Repository Structure
-
-```text
-namma-space/
-├── index.html                                    # Main Web UI, Split-Screen SLAM Overlay & Modals
-├── package.json                                  # Scripts (npm run dev, build, reconstruct)
-├── vite.config.js                                # Vite bundler + auto-spawn Python SLAM backend
-├── .github/workflows/deploy-pages.yml            # Automatic GitHub Pages Web Viewer deployment
-├── src/
-│   ├── main.js                                   # 3D Scene, Free-Roaming WASD Physics & Search UI
-│   ├── liveScanner.js                            # Split-Screen Live RGB-D SLAM (map + trajectory + ego)
-│   ├── semantic3DBuilder.js                      # Crisp GLSL 3D SLAM Point Cloud + Frustum Renderer
-│   ├── indoorScene.js                            # Multi-Room 3D Digital Twin & .GLB/.PLY Loader
-│   ├── pathfinding.js                            # 0.25m 2D Occupancy Grid & 8-Way A* Pathfinding
-│   ├── arNavigation.js                           # Live Smartphone Camera AR Navigation Overlay
-│   └── style.css                                 # Glassmorphic HUD & Split-Screen SLAM styling
-├── pipeline/
-│   ├── server.py                                 # Real-Time MiDaS_small + Pinhole SLAM + YOLOv8 Server
-│   ├── reconstruct.py                            # CLI Video-to-3D SLAM Reconstructor & SOP Auditor
-│   └── requirements.txt                          # Python dependencies (OpenCV, PyTorch, YOLOv8, MiDaS)
-├── test/                                         # Required Sample Data Directory for Round 1
-│   ├── sample_home_walkthrough.mp4               # Sample indoor walkthrough video for testing
-│   ├── sample_capture_manifest.json              # Sample capture SOP benchmark metadata
-│   ├── sample_pois.json                          # Sample spatial POI coordinates & labels
-│   └── reconstructed_output/                     # Output generated by `python pipeline/reconstruct.py`
-│       ├── reconstructed_scene.ply               # Reconstructed 56,681-point 3D colored point cloud
-│       ├── slam_scene.json                       # Reconstructed 3D SLAM Map + Trajectory + POIs
-│       ├── occupancy_grid.json                   # 2D Walkable Floor Occupancy Grid
-│       └── sop_reconstruction_report.json        # Quantitative SOP Health Score Report
-└── docs/
-    ├── Technical_Abstract_and_SOP.pdf            # Ready-to-submit 4-Page Technical Abstract & SOP PDF
-    ├── Technical_Abstract_and_SOP.md             # Markdown source for Technical Abstract & SOP
-    ├── Proof_of_Concept_and_Web_Viewer_Link.pdf  # Ready-to-submit PoC & Web Viewer Link PDF
-    └── Proof_of_Concept_and_Web_Viewer_Link.md   # Markdown source for PoC & Web Viewer Link
+To run the Python backend standalone:
+```bash
+python pipeline/server.py
 ```
+
+---
+
+## 5. AI Model Configuration
+
+On startup, `pipeline/server.py` automatically loads:
+- **YOLOv8n** (`yolov8n.pt` via `ultralytics`) for object/furniture detection.
+- **MiDaS_small** (via `torch.hub` `intel-isl/MiDaS`) for monocular relative inverse depth estimation.
+
+Ensure internet access on first run so PyTorch Hub and Ultralytics can cache weights locally, or pre-populate `~/.cache/torch/hub` and `yolov8n.pt`.
+
+---
+
+## 6. Workflows
+
+- **Live Scan**: Click **📡 Live Guided Scan** in the top bar, grant camera permission, move slowly around the room, then click finish to validate and render the 3D map.
+- **Upload Video**: Click **🎥 Video → 3D**, select an `.mp4`, `.mov`, or `.webm` walkthrough video, monitor progress, and inspect the reconstructed 3D scene.
+- **Load Sample Environment**: Click **🎥 Video → 3D** → **🧪 Load Sample Scan** to load the validated pre-built sample (`public/test/slam_scene.json`).
+- **Navigation**: Click any POI in the left sidebar (or search with `/`) to compute an A* route, view distance, or teleport/walk to the destination.
+
+---
+
+## 7. CLI Reconstruction
+
+```bash
+npm run reconstruct
+# or:
+python pipeline/reconstruct.py --input public/test/sample_home_walkthrough.mp4 --output public/test/reconstructed_output
+```
+
+---
+
+## 8. Running Tests
+
+```bash
+# Navigation & Scene Schema tests (Node built-in test runner)
+node --test tests/pathfinding.test.js
+
+# Python SLAM & Schema tests
+python -m unittest pipeline/test_slam.py -v
+
+# Production build check
+npm run build
+```
+
+---
+
+## 9. Deployment
+
+- **Frontend (GitHub Pages)**: Configured in [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) with `actions/configure-pages@v5` (`enablement: true`).
+- **Backend**: GitHub Pages serves static assets only and cannot execute `pipeline/server.py`. To enable live/video reconstruction in production, host `pipeline/server.py` separately over HTTPS and build the frontend with `VITE_API_BASE_URL=https://your-backend-host`. Without a hosted backend, the deployed site supports the sandbox environment, `.GLB`/`.PLY` import, and **Load Sample Scan**.
+
+---
+
+## 10. Known Technical Limitations
+
+1. **Relative Depth (Not Independently Metric)**: `MiDaS_small` produces relative inverse depth mapped to an assumed near/far range (`depth_confidence: "relative_assumed"`). Absolute meter scale is an estimate unless calibrated against known scene dimensions.
+2. **Monocular Scale Drift**: Visual odometry from a single RGB camera can accumulate scale drift over long trajectories or pure-rotation segments.
+3. **Static Hosting**: GitHub Pages cannot run Python; live camera SLAM and video-to-3D require a running Python backend.

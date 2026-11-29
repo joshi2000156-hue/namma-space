@@ -76,9 +76,9 @@ export default defineConfig({
               res.writeHead(200, { 'Content-Type': 'application/json' });
               res.end(
                 JSON.stringify({
-                  percent: 50,
-                  stage: 'Browser 3D SLAM Engine Active',
-                  detail: 'Reconstructing 3D structure locally in browser...',
+                  percent: 0,
+                  stage: 'Backend offline',
+                  detail: 'Python reconstruction server is offline or warming up.',
                   fallback: true
                 })
               );

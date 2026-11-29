@@ -55,14 +55,21 @@ def compute_blur_score(gray_frame: np.ndarray) -> float:
 
 def ensure_sample_walkthrough_video(video_path: Path) -> Path:
     """
-    Creates a realistic 640x480 @ 15fps indoor home walkthrough video (`test/sample_home_walkthrough.mp4`)
-    if it does not already exist, so judges cloning the GitHub repo have a working video in `test/`.
+    Returns the path to the sample home walkthrough video.
+    The sample video lives at public/test/sample_home_walkthrough.mp4
+    relative to the repository root (not pipeline/).
     """
+    # Try the passed path first (may already be absolute or correct relative)
     if video_path.exists() and video_path.stat().st_size > 10000:
         return video_path
+    # Also try relative to repo root (parent of pipeline/)
+    repo_root = Path(__file__).resolve().parent.parent
+    alt_path = repo_root / "public" / "test" / "sample_home_walkthrough.mp4"
+    if alt_path.exists() and alt_path.stat().st_size > 10000:
+        return alt_path
     raise FileNotFoundError(
-        f"{video_path} not found. The synthetic placeholder video generator was removed; "
-        "supply a real recorded room video."
+        f"Sample video not found at '{video_path}' or '{alt_path}'. "
+        "Supply a real recorded room video with --input path/to/video.mp4"
     )
 
 
