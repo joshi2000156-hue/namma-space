@@ -243,13 +243,14 @@ export function disposeSceneGroup(group) {
 /**
  * Toggles visibility of reconstructed scene layers independently.
  */
-export function setSceneLayerVisibility(rootGroup, { mesh, pointCloud, trajectory, frustum } = {}) {
+export function setSceneLayerVisibility(rootGroup, { mesh, pointCloud, trajectory, frustum, referenceGrid } = {}) {
   const layers = rootGroup?.userData?.layers;
   if (!layers) return;
   if (typeof mesh === 'boolean' && layers.surfaceMeshGroup) layers.surfaceMeshGroup.visible = mesh;
   if (typeof pointCloud === 'boolean' && layers.pointCloud) layers.pointCloud.visible = pointCloud;
   if (typeof trajectory === 'boolean' && layers.trajectoryLine) layers.trajectoryLine.visible = trajectory;
   if (typeof frustum === 'boolean' && layers.frustumGroup) layers.frustumGroup.visible = frustum;
+  if (typeof referenceGrid === 'boolean' && layers.referenceGridGroup) layers.referenceGridGroup.visible = referenceGrid;
 }
 
 /**
@@ -275,7 +276,10 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   const cz = (dims.min_z + dims.max_z) / 2;
   const span = Math.max(5.5, Math.max(dims.width_m, dims.depth_m) * 1.45);
 
-  // 1. Subtle Dark Studio Metric Ground Plane & Grid
+  // 1. Viewer Reference Grid (strictly separate from reconstructed floor geometry)
+  const referenceGridGroup = new THREE.Group();
+  referenceGridGroup.name = 'SLAM_ReferenceGrid';
+
   const floorPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(span, span),
     new THREE.MeshStandardMaterial({
@@ -288,7 +292,7 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   floorPlane.position.set(cx, -0.01, cz);
   floorPlane.receiveShadow = true;
   floorPlane.name = 'SlamFloorGrid';
-  rootGroup.add(floorPlane);
+  referenceGridGroup.add(floorPlane);
   interactableMeshes.push(floorPlane);
 
   const gridHelper = new THREE.GridHelper(
@@ -300,7 +304,9 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
   gridHelper.position.set(cx, 0.0, cz);
   gridHelper.material.opacity = 0.22;
   gridHelper.material.transparent = true;
-  rootGroup.add(gridHelper);
+  gridHelper.name = 'SlamReferenceGridHelper';
+  referenceGridGroup.add(gridHelper);
+  rootGroup.add(referenceGridGroup);
 
   // 2. Reconstructed 3D Surface Meshes (`surface_meshes`)
   const surfaceMeshGroup = new THREE.Group();
@@ -337,7 +343,8 @@ export async function buildFinalized3DScene(sceneGraph, scene, pathfinder) {
     surfaceMeshGroup,
     pointCloud: splatCloud,
     trajectoryLine: slamVis?.userData?.trajectoryLine || null,
-    frustumGroup: slamVis?.userData?.frustumGroup || null
+    frustumGroup: slamVis?.userData?.frustumGroup || null,
+    referenceGridGroup
   };
 
   // 5. Register Scanned 3D Obstacles in A* Pathfinder

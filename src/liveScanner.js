@@ -998,12 +998,14 @@ export class LiveGuidedScanner {
         depth_m: depthM,
         height_m: 2.65,
         floor_area_m2: areaM2,
+        is_estimate: true,
+        scale_note: 'relative_assumed',
         min_x: Number(this.minX.toFixed(2)),
         max_x: Number(this.maxX.toFixed(2)),
         min_z: Number(this.minZ.toFixed(2)),
         max_z: Number(this.maxZ.toFixed(2)),
         angular_coverage_deg: Math.round(Math.min(360, Math.abs((this.camYaw * 180) / Math.PI) + 62)),
-        coverage_percent: Math.min(100, Math.round((this.distanceTravelled / 10.0) * 100))
+        coverage_percent: null
       },
       slam_telemetry: {
         total_map_points: count,

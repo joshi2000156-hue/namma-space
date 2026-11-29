@@ -416,7 +416,7 @@ async function applyAiReconstructedSceneGraph(sceneGraph, isSample = false) {
   const sampleTag = isSample ? ' [SAMPLE]' : '';
   if (subtitleEl && dims) {
     subtitleEl.textContent =
-      `✨${sampleTag} 3D map • ${distTravelled.toFixed(1)}m walked • ${dims.width_m}m × ${dims.depth_m}m (${dims.floor_area_m2} m²)`;
+      `✨${sampleTag} 3D map • ~${distTravelled.toFixed(1)}m est. • ~${dims.width_m}m × ${dims.depth_m}m est. (${dims.floor_area_m2} m² bounds)`;
   }
 
   rebuildPoiVisuals();

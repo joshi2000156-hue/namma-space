@@ -120,14 +120,16 @@ test('createReconstructedSurfaceMesh creates BufferGeometry with normals and col
     surfaceMeshGroup: meshGroup,
     pointCloud: new THREE.Points(),
     trajectoryLine: new THREE.Line(),
-    frustumGroup: new THREE.Group()
+    frustumGroup: new THREE.Group(),
+    referenceGridGroup: new THREE.Group()
   };
 
-  setSceneLayerVisibility(root, { mesh: false, pointCloud: true, trajectory: false, frustum: true });
+  setSceneLayerVisibility(root, { mesh: false, pointCloud: true, trajectory: false, frustum: true, referenceGrid: false });
   assert.equal(meshGroup.visible, false);
   assert.equal(root.userData.layers.pointCloud.visible, true);
   assert.equal(root.userData.layers.trajectoryLine.visible, false);
   assert.equal(root.userData.layers.frustumGroup.visible, true);
+  assert.equal(root.userData.layers.referenceGridGroup.visible, false);
 
   // Should not throw when disposing
   disposeSceneGroup(root);

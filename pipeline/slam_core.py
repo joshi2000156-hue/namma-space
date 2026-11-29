@@ -742,13 +742,15 @@ def build_surface_mesh(
             if ix1 is not None and iz1 is not None and iyz is not None and ixy is not None:
                 _emit_quad_or_tri(ix1, iz1, iyz, ixy)
 
-        # Sloped horizontal/ramp planes (for grazing floors, stairs, and curved furniture)
-        if not xz_ok:
+        # Sloped horizontal/ramp planes (for grazing floors/ramps without bowtie self-intersections)
+        if not xz_ok and not xy_ok and iz1 is not None:
             ixyz = voxel_map.get((x + 1, y + 1, z + 1))
-            if ixy is not None and iyz is not None and ixyz is not None:
+            if ixy is not None and ixyz is not None:
                 _emit_quad_or_tri(i000, ixy, ixyz, iz1)
-            if ix1 is not None and ixy is not None and ixz is not None and iyz is not None:
-                _emit_quad_or_tri(i000, ixy, iyz, ix1)
+        if not xz_ok and not yz_ok and ix1 is not None:
+            ixyz = voxel_map.get((x + 1, y + 1, z + 1))
+            if iyz is not None and ixyz is not None:
+                _emit_quad_or_tri(i000, ix1, ixyz, iyz)
 
     if len(tris) < 2:
         return _empty_surface_mesh(0.0, vs)
@@ -827,8 +829,8 @@ def build_surface_mesh(
 def finalize_live_surface(payload: dict) -> dict:
     """
     Shared finalization for live scanning: takes accumulated points/colors from the live
-    scanner, applies the same surface mesh reconstruction as offline video scans, and
-    returns a validated surface_meshes array + quality telemetry.
+    scanner, applies the same outlier filtering & voxel fusion as offline video scans,
+    and builds a validated surface mesh.
     """
     pos_flat = payload.get("positions", [])
     col_flat = payload.get("colors", [])
@@ -838,13 +840,36 @@ def finalize_live_surface(payload: dict) -> dict:
         return {"status": "ok", "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)]}
 
     P = np.asarray(pos_flat, dtype=np.float64).reshape(-1, 3)
+    valid = np.isfinite(P).all(axis=1) & (np.abs(P).max(axis=1) < 500.0)
     if col_flat and len(col_flat) == len(pos_flat):
         C = np.asarray(col_flat, dtype=np.float64).reshape(-1, 3)
+        valid &= np.isfinite(C).all(axis=1)
+        P, C = P[valid], C[valid]
+        if len(C) > 0 and C.max() > 1.0:
+            C = C / 255.0
+        C = np.clip(C, 0.0, 1.0)
     else:
-        C = None
+        P = P[valid]
+        C = np.full_like(P, 0.72)
 
-    mesh = build_surface_mesh(P, C, voxel_size=voxel_size)
-    return {"status": "ok", "surface_meshes": [mesh]}
+    if len(P) < 12:
+        return {"status": "ok", "surface_meshes": [_empty_surface_mesh(0.0, voxel_size)]}
+
+    # Multi-view voxel fusion (matches process_scan() fusion stage)
+    vs_fuse = 0.035
+    keys = np.floor(P / vs_fuse).astype(np.int64)
+    _, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    nv = len(cnt)
+    cf = cnt.astype(np.float64)
+    Pm = np.stack([np.bincount(inv, P[:, k], nv) for k in range(3)], axis=1) / cf[:, None]
+    Cm = np.stack([np.bincount(inv, C[:, k], nv) for k in range(3)], axis=1) / cf[:, None]
+    sel = cnt >= 2
+    if sel.sum() >= 1000:
+        Pm, Cm = Pm[sel], Cm[sel]
+
+    mesh = build_surface_mesh(Pm, Cm, voxel_size=voxel_size)
+    return {"status": "ok", "surface_meshes": [mesh], "fused_point_count": int(len(Pm))}
 
 
 # ---------------------------------------------------------------------- live endpoint
@@ -1087,7 +1112,7 @@ def process_scan(S, payload: dict) -> dict:
         })
 
     S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
-    surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.09)
+    surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
 
     elapsed = round(time.time() - t0, 2)
     S.update_progress(100, "Complete", "3D map ready", n_in, n_in, n_pts)
