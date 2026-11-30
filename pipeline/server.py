@@ -73,18 +73,41 @@ def _load_ai_models_background():
             )
 
         MIDAS_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-        # Prefer local torch hub cache first so startup never hangs on GitHub network timeouts
-        local_hub_dir = Path.home() / ".cache" / "torch" / "hub" / "intel-isl_MiDaS_master"
-        if local_hub_dir.exists():
-            MIDAS_MODEL = torch.hub.load(
-                str(local_hub_dir), "MiDaS_small", source="local", trust_repo=True
-            )
-            midas_transforms = torch.hub.load(
-                str(local_hub_dir), "transforms", source="local", trust_repo=True
-            )
-        else:
-            MIDAS_MODEL = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True, skip_validation=True)
-            midas_transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True, skip_validation=True)
+        # MiDaS_small internally calls torch.hub.load() for EfficientNet-Lite3.
+        # That nested call omits trust_repo/skip_validation, which causes an
+        # interactive prompt and GitHub API validation failure on hosted servers.
+        original_hub_load = torch.hub.load
+
+        def _load_midas_dependency(repo_or_dir, *args, **kwargs):
+            repo_name = str(repo_or_dir).split(":", 1)[0]
+            if repo_name == "rwightman/gen-efficientnet-pytorch":
+                kwargs["trust_repo"] = True
+                kwargs["skip_validation"] = True
+            return original_hub_load(repo_or_dir, *args, **kwargs)
+
+        # Scope the override to model initialization, then restore torch.hub.load.
+        torch.hub.load = _load_midas_dependency
+        try:
+            # Prefer local torch hub cache first so startup never hangs on GitHub network timeouts.
+            local_hub_dir = Path.home() / ".cache" / "torch" / "hub" / "intel-isl_MiDaS_master"
+            if local_hub_dir.exists():
+                MIDAS_MODEL = torch.hub.load(
+                    str(local_hub_dir), "MiDaS_small", source="local", trust_repo=True
+                )
+                midas_transforms = torch.hub.load(
+                    str(local_hub_dir), "transforms", source="local", trust_repo=True
+                )
+            else:
+                MIDAS_MODEL = torch.hub.load(
+                    "intel-isl/MiDaS", "MiDaS_small",
+                    trust_repo=True, skip_validation=True
+                )
+                midas_transforms = torch.hub.load(
+                    "intel-isl/MiDaS", "transforms",
+                    trust_repo=True, skip_validation=True
+                )
+        finally:
+            torch.hub.load = original_hub_load
 
         MIDAS_MODEL.to(MIDAS_DEVICE)
         MIDAS_MODEL.eval()
