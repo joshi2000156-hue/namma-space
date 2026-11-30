@@ -57,6 +57,21 @@ def _load_ai_models_background():
     try:
         import torch
 
+        # MiDaS_small can load EfficientNet through a nested torch.hub.load().
+        # Pre-trust that exact upstream dependency because Render has no stdin
+        # for PyTorch Hub's interactive trust prompt.
+        hub_dir = Path(torch.hub.get_dir())
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        trusted_list = hub_dir / "trusted_list"
+        trusted_text = trusted_list.read_text(encoding="utf-8") if trusted_list.exists() else ""
+        trusted_repo = "rwightman_gen-efficientnet-pytorch"
+        if trusted_repo not in trusted_text.splitlines():
+            separator = "" if not trusted_text or trusted_text.endswith("\\n") else "\\n"
+            trusted_list.write_text(
+                trusted_text + separator + trusted_repo + "\\n",
+                encoding="utf-8",
+            )
+
         MIDAS_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
         # Prefer local torch hub cache first so startup never hangs on GitHub network timeouts
         local_hub_dir = Path.home() / ".cache" / "torch" / "hub" / "intel-isl_MiDaS_master"
