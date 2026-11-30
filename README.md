@@ -1,110 +1,111 @@
 # Namma Space
 
-Interactive indoor digital twin and spatial navigation platform built with **Three.js + Vite** (frontend) and **Python + OpenCV + MiDaS + YOLOv8** (reconstruction backend).
+Namma Space is a web-based indoor spatial viewer and experimental monocular video-to-3D reconstruction project. The frontend uses Three.js and Vite. The optional Python backend uses OpenCV and PyTorch with MiDaS_small depth estimation.
 
----
+## Current Round 2 branch status
 
-## 1. What Namma Space Does
+- The web viewer and navigation code are in this repository.
+- The Python API exposes health, progress, live-frame, and video-reconstruction endpoints.
+- The reconstruction pipeline uses KLT feature tracking, visual-odometry geometry, relative monocular depth, and 3D point/voxel fusion.
+- **YOLO object detection is disabled in this deployment branch** to reduce memory use on Render's 512 MB free instance. Detection fields may therefore be empty.
+- **Hosted MiDaS readiness must be checked before claiming live reconstruction works.** Visit `/api/health`; live depth reconstruction should only be demonstrated when `midas_loaded` is `true` and an actual team-recorded capture has been processed successfully.
 
-- **3D Indoor Visualization & Free-Roaming**: 60 FPS WebGL viewer supporting Orbit, First-Person Walkthrough (`WASD` + mouse look + mobile touch D-pad), and 2D NavMesh Radar.
-- **Live Camera SLAM & Video-to-3D Reconstruction**: Reconstructs indoor scenes from live camera feeds (`/api/slam-depth`) or uploaded walkthrough videos (`/api/reconstruct-scan`) using KLT optical flow, Essential-matrix visual odometry, affine-locked `MiDaS_small` depth, voxel fusion, and `YOLOv8n` object detection.
-- **Obstacle-Aware Indoor Navigation**: 0.25 m 2D occupancy grid (`FREE`, `OCCUPIED`, `UNKNOWN`) with 8-directional A* pathfinding, line-of-sight smoothing, POI search (`/`), click-to-tag 3D POIs, and mobile AR navigation.
-- **Sandbox & Sample Modes**: Includes a procedural sandbox office environment on startup and a pre-built sample reconstruction (`public/test/slam_scene.json`) that works even without a Python backend.
+Do not describe relative MiDaS depth as independently measured metric depth. The code maps relative inverse depth into an assumed distance range; absolute scale can drift without external calibration.
 
----
+## Features in the codebase
 
-## 2. Architecture Overview
+- Three.js indoor scene viewer with orbit and first-person navigation modes.
+- Point-cloud / PLY scene viewing and scene import workflows.
+- POI display and search, occupancy-grid pathfinding, and route visualization.
+- Browser camera capture and uploaded-video reconstruction workflows that call the Python backend.
+- A Python pipeline for feature tracking, pose estimation, MiDaS depth inference, scene fusion, and scene-schema validation.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module dependency map, coordinate conventions (right-handed, Y-up, meters), and data flow.  
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for GitHub Pages and production backend hosting.  
-See [`docs/ROUND2_ENGINEERING_AUDIT.md`](docs/ROUND2_ENGINEERING_AUDIT.md) for the Round 2 engineering audit.
+Availability of backend-dependent features depends on the backend health status and available memory. A locally working workflow does not prove that the hosted instance can run the same model.
 
----
+## Repository layout
 
-## 3. Installation
+- `src/`: frontend viewer, navigation, capture, and scene-building modules.
+- `pipeline/`: Python HTTP server, SLAM/reconstruction pipeline, schema validation, and Python tests.
+- `tests/`: JavaScript automated tests.
+- `public/test/`: development/test assets. Use these as Round 2 evidence only if the team can verify that the source capture was recorded by the team. They do not replace the mandatory unedited RAW_CAPTURE videos and capture log.
+- `docs/`: architecture, deployment notes, engineering audit, and earlier technical notes.
 
-Prerequisites: **Node.js 18+** and **Python 3.10+**.
+## Requirements
+
+- Node.js 18 or newer.
+- Python 3.11 recommended (the hosted Render service is configured for Python 3.11.11).
+
+Install frontend dependencies:
 
 ```bash
-# Install frontend dependencies
 npm ci
+```
 
-# Install Python AI & CV dependencies
+Install Python backend dependencies:
+
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.venv\\Scripts\\Activate.ps1
+# macOS / Linux:
+source .venv/bin/activate
 pip install -r pipeline/requirements.txt
 ```
 
----
+## Run locally
 
-## 4. Running Frontend & Python Backend (Local Development)
+Run the backend and frontend in **separate terminals**.
+
+Terminal 1 - Python backend:
+
+```bash
+python pipeline/server.py
+```
+
+By default the backend listens on `http://127.0.0.1:8000`. The `HOST` and `PORT` environment variables can override the bind address and port.
+
+Terminal 2 - Vite frontend:
 
 ```bash
 npm run dev
 ```
 
-`npm run dev` starts:
-- **Vite Frontend**: `http://localhost:5173` (proxies `/api/*` to `http://127.0.0.1:8000`)
-- **Python AI Backend**: `python pipeline/server.py` listening on `127.0.0.1:8000` (override with `HOST` and `PORT` env vars)
+Vite serves the frontend at the local URL printed in the terminal. The `dev` script starts Vite only; it does not start the Python process.
 
-To run the Python backend standalone:
-```bash
-python pipeline/server.py
-```
-
----
-
-## 5. AI Model Configuration
-
-On startup, `pipeline/server.py` automatically loads:
-- **YOLOv8n** (`yolov8n.pt` via `ultralytics`) for object/furniture detection.
-- **MiDaS_small** (via `torch.hub` `intel-isl/MiDaS`) for monocular relative inverse depth estimation.
-
-Ensure internet access on first run so PyTorch Hub and Ultralytics can cache weights locally, or pre-populate `~/.cache/torch/hub` and `yolov8n.pt`.
-
----
-
-## 6. Workflows
-
-- **Live Scan**: Click **📡 Live Guided Scan** in the top bar, grant camera permission, move slowly around the room, then click finish to validate and render the 3D map.
-- **Upload Video**: Click **🎥 Video → 3D**, select an `.mp4`, `.mov`, or `.webm` walkthrough video, monitor progress, and inspect the reconstructed 3D scene.
-- **Load Sample Environment**: Click **🎥 Video → 3D** → **🧪 Load Sample Scan** to load the validated pre-built sample (`public/test/slam_scene.json`).
-- **Navigation**: Click any POI in the left sidebar (or search with `/`) to compute an A* route, view distance, or teleport/walk to the destination.
-
----
-
-## 7. CLI Reconstruction
+## Tests and build
 
 ```bash
-npm run reconstruct
-# or:
-python pipeline/reconstruct.py --input public/test/sample_home_walkthrough.mp4 --output public/test/reconstructed_output
-```
+# Frontend production build
+npm run build
 
----
-
-## 8. Running Tests
-
-```bash
-# Navigation & Scene Schema tests (Node built-in test runner)
+# JavaScript pathfinding tests
 node --test tests/pathfinding.test.js
 
-# Python SLAM & Schema tests
+# Python SLAM/schema tests
 python -m unittest pipeline/test_slam.py -v
-
-# Production build check
-npm run build
 ```
 
----
+## Backend API
 
-## 9. Deployment
+- `GET /api/health` - server and model readiness.
+- `GET /api/progress` - reconstruction progress.
+- `POST /api/slam-depth` - process a live camera frame.
+- `POST /api/reconstruct-scan` - reconstruct a scene from uploaded keyframes.
 
-- **Frontend (GitHub Pages)**: Configured in [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) with `actions/configure-pages@v5` (`enablement: true`).
-- **Backend**: GitHub Pages serves static assets only and cannot execute `pipeline/server.py`. To enable live/video reconstruction in production, host `pipeline/server.py` separately over HTTPS and build the frontend with `VITE_API_BASE_URL=https://your-backend-host`. Without a hosted backend, the deployed site supports the sandbox environment, `.GLB`/`.PLY` import, and **Load Sample Scan**.
+Check `/api/health` before a demo. A response with `midas_loaded: false` means depth-based reconstruction is not ready on that instance.
 
----
+## Deployment notes
 
-## 10. Known Technical Limitations
+The frontend is static and can be hosted on Vercel, Netlify, or GitHub Pages. The Python backend must be hosted separately; static hosting does not execute Python. The current Render free instance has a 512 MB RAM limit, so it may be unable to load MiDaS even with YOLO disabled. Do not claim the hosted reconstruction path is operational until a full test on the deployed URL succeeds.
 
-1. **Relative Depth (Not Independently Metric)**: `MiDaS_small` produces relative inverse depth mapped to an assumed near/far range (`depth_confidence: "relative_assumed"`). Absolute meter scale is an estimate unless calibrated against known scene dimensions.
-2. **Monocular Scale Drift**: Visual odometry from a single RGB camera can accumulate scale drift over long trajectories or pure-rotation segments.
-3. **Static Hosting**: GitHub Pages cannot run Python; live camera SLAM and video-to-3D require a running Python backend.
+## Open-source credits
+
+See [CREDITS.md](CREDITS.md) for the main libraries, upstream projects, license identifiers, and model-weight cautions.
+
+## Round 2 capture and integrity requirements
+
+- Record the submitted room walkthroughs yourselves, using your own space and phone.
+- Keep the original, unedited phone videos as RAW_CAPTURE evidence.
+- Do not submit public datasets, another team's footage, generated room geometry, or a prebuilt reconstruction as if it came from your scan.
+- The abstract, narrated video, source code, and hosted demo must describe the same implementation and only claim features that were actually tested.
+- Do not put API keys, passwords, or private tokens in this repository.
