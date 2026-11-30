@@ -68,8 +68,8 @@ def _load_ai_models_background():
                 str(local_hub_dir), "transforms", source="local", trust_repo=True
             )
         else:
-            MIDAS_MODEL = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True)
-            midas_transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True)
+            MIDAS_MODEL = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True, skip_validation=True)
+            midas_transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True, skip_validation=True)
 
         MIDAS_MODEL.to(MIDAS_DEVICE)
         MIDAS_MODEL.eval()
