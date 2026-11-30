@@ -840,7 +840,9 @@ def finalize_live_surface(payload: dict) -> dict:
 
 class ReconstructionRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        msg = args[0] if args else ""
+        # HTTPStatus values can be passed as log arguments (for example, 501).
+        # Convert arguments to text before filtering request paths.
+        msg = " ".join(str(arg) for arg in args)
         if "/api/progress" not in msg and "/api/slam-depth" not in msg:
             super().log_message(format, *args)
 
