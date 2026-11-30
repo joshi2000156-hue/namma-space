@@ -438,7 +438,9 @@ export function buildReconstructionReportData(sceneGraph = {}, captureSummary = 
         rejectedObs: sr.rejected_observations ?? 0,
         depthRmsMed: typeof sr.median_depth_fit_rms === 'number' ? sr.median_depth_fit_rms.toFixed(4) : 'N/A',
         depthRmsMean: typeof sr.mean_depth_fit_rms === 'number' ? sr.mean_depth_fit_rms.toFixed(4) : 'N/A',
-        voxelSpread: typeof fs.mean_voxel_spread_m === 'number' ? `${fs.mean_voxel_spread_m.toFixed(4)} m` : 'N/A',
+        voxelSpread: typeof (fs.within_voxel_spread_m ?? fs.mean_voxel_spread_m) === 'number' ? `${(fs.within_voxel_spread_m ?? fs.mean_voxel_spread_m).toFixed(4)} m` : 'N/A',
+        crossViewResidual: typeof fs.cross_view_residual_m === 'number' ? `${fs.cross_view_residual_m.toFixed(4)} m` : 'N/A',
+        parallaxVoxels: fs.parallax_supported_voxels ?? 'N/A',
         inconsistentFiltered: fs.inconsistent_points_filtered ?? 0
       };
     })(),
@@ -548,7 +550,8 @@ export function formatReconstructionReportHtml(reportData) {
         <div><span>Accepted / Rejected Obs.</span><strong>${escapeHtml(r.slamReliability.acceptedObs)} / ${escapeHtml(r.slamReliability.rejectedObs)}</strong></div>
         <div><span>Pure-Rot / Low-Parallax</span><strong>${escapeHtml(r.slamReliability.pureRotFrames)} / ${escapeHtml(r.slamReliability.lowParFrames)}</strong></div>
         <div><span>Depth-Fit RMS (Med/Mean)</span><strong>${escapeHtml(r.slamReliability.depthRmsMed)} / ${escapeHtml(r.slamReliability.depthRmsMean)}</strong></div>
-        <div><span>Voxel Spread / Filtered</span><strong>${escapeHtml(r.slamReliability.voxelSpread)} / ${escapeHtml(r.slamReliability.inconsistentFiltered)}</strong></div>
+        <div><span>Within-Voxel / Cross-View Res.</span><strong>${escapeHtml(r.slamReliability.voxelSpread)} / ${escapeHtml(r.slamReliability.crossViewResidual)}</strong></div>
+        <div><span>Parallax Voxels / Outliers Filt.</span><strong>${escapeHtml(r.slamReliability.parallaxVoxels)} / ${escapeHtml(r.slamReliability.inconsistentFiltered)}</strong></div>
       </div>
     </div>` : ''}
     <div class="recon-report-section">

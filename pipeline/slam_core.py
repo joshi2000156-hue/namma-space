@@ -770,6 +770,20 @@ def regularize_room(P: np.ndarray):
     return Q, T
 
 
+def _has_planar_continuity(coords: np.ndarray, vs: float) -> bool:
+    """Checks if a local cluster of voxel centroids forms a thin planar/curved surface rather than a 3D noise blob."""
+    if len(coords) < 4:
+        return False
+    centered = coords - coords.mean(axis=0)
+    cov = centered.T @ centered
+    eigvals = np.linalg.eigvalsh(cov)
+    if eigvals[2] <= 1e-9:
+        return False
+    planarity = (eigvals[1] - eigvals[0]) / eigvals[2]
+    thickness = math.sqrt(max(0.0, float(eigvals[0])) / len(coords))
+    return bool(planarity >= 0.22 or thickness <= 0.75 * vs)
+
+
 def fuse_observations(
     observations: list,
     voxel_size: float = 0.035,
@@ -777,17 +791,16 @@ def fuse_observations(
     max_points: int = 240000,
 ) -> tuple:
     """
-    Observation-aware multi-view voxel fusion.
-    Counts distinct `frame_id` support per voxel (NOT raw point count) so 100 duplicate
-    points from 1 frame count as 1 observation, not 100.
-    Computes confidence-weighted voxel centroids and preserves legitimate single-view
-    points when multi-view support is unavailable.
+    Observation-aware multi-view voxel fusion with cross-observation consistency,
+    independent parallax-view support tracking, and geometric single-view validation.
     Returns (Pm, Cm, stats_dict).
     """
-    pts_list, col_list, fid_list, w_list = [], [], [], []
+    pts_list, col_list, fid_list, w_list, par_list, oid_list = [], [], [], [], [], []
     distinct_frames = set()
+    cam_positions = []
+    parallax_obs_count = 0
 
-    for obs in observations:
+    for obs_idx, obs in enumerate(observations):
         pts = np.asarray(obs.get("points", []), dtype=np.float64)
         if pts.ndim == 1 and len(pts) % 3 == 0:
             pts = pts.reshape(-1, 3)
@@ -808,13 +821,25 @@ def fuse_observations(
             cols = cols / 255.0
         cols = np.clip(cols, 0.0, 1.0)
 
-        fid = int(obs.get("frame_id", 0))
+        fid = int(obs.get("frame_id", obs_idx))
         conf = float(np.clip(obs.get("tracking_confidence", 1.0), 0.1, 1.0))
+        is_pure = bool(obs.get("is_pure_rotation", False))
+        par_px = float(obs.get("parallax_px", 2.0 if not is_pure else 0.0))
+        has_par = bool(obs.get("has_parallax_evidence", (not is_pure and par_px >= 1.2)))
+        if has_par:
+            parallax_obs_count += 1
+        cpos = obs.get("camera_pos")
+        if cpos is not None and len(cpos) == 3:
+            cam_positions.append(np.asarray(cpos, dtype=np.float64))
+
         distinct_frames.add(fid)
+        n_p = len(pts)
         pts_list.append(pts)
         col_list.append(cols)
-        fid_list.append(np.full(len(pts), fid, dtype=np.int64))
-        w_list.append(np.full(len(pts), conf, dtype=np.float64))
+        fid_list.append(np.full(n_p, fid, dtype=np.int64))
+        w_list.append(np.full(n_p, conf, dtype=np.float64))
+        par_list.append(np.full(n_p, 1 if has_par else 0, dtype=np.int8))
+        oid_list.append(np.full(n_p, obs_idx, dtype=np.int64))
 
     if not pts_list:
         return np.zeros((0, 3)), np.zeros((0, 3)), {
@@ -823,69 +848,155 @@ def fuse_observations(
             "independent_frame_count": 0,
             "multiview_voxel_count": 0,
             "single_view_voxel_count": 0,
+            "parallax_supported_voxels": 0,
+            "parallax_supported_observations": 0,
+            "max_camera_baseline_m": 0.0,
             "multiview_ratio": 0.0,
             "multiview_filter_applied": False,
+            "within_voxel_spread_m": 0.0,
+            "cross_view_residual_m": 0.0,
+            "inconsistent_points_filtered": 0,
+            "single_view_clusters_rejected": 0,
         }
 
     P = np.concatenate(pts_list)
     C = np.concatenate(col_list)
     F = np.concatenate(fid_list)
     W = np.concatenate(w_list)
+    PAR = np.concatenate(par_list)
+
+    max_baseline_m = 0.0
+    if len(cam_positions) >= 2:
+        cp_arr = np.vstack(cam_positions)
+        diffs = cp_arr[:, None, :] - cp_arr[None, :, :]
+        max_baseline_m = round(float(np.max(np.linalg.norm(diffs, axis=2))), 3)
 
     vs = float(max(0.01, voxel_size))
+
+    # 1. Cross-observation surface-alignment consistency on coarse surface patches (3 * vs)
+    patch_vs = max(0.08, 3.0 * vs)
+    p_keys = np.floor(P / patch_vs).astype(np.int64)
+    _, p_inv = np.unique(p_keys, axis=0, return_inverse=True)
+    p_inv = p_inv.ravel()
+    np_patches = int(p_inv.max()) + 1 if len(p_inv) > 0 else 0
+
+    pf_pairs = np.unique(np.column_stack([p_inv, F]), axis=0)
+    patch_frame_support = np.bincount(pf_pairs[:, 0], minlength=np_patches)
+
+    # Weighted patch centroids & unweighted medians for cross-view residual check
+    pw_sum = np.bincount(p_inv, weights=W, minlength=np_patches)
+    pw_safe = np.maximum(1e-9, pw_sum)[:, None]
+    patch_cent = np.stack([np.bincount(p_inv, weights=P[:, k] * W, minlength=np_patches) for k in range(3)], axis=1) / pw_safe
+
+    inconsistent_mask = np.zeros(len(P), dtype=bool)
+    cross_res_list = []
+    mv_patch_ids = np.where(patch_frame_support >= 2)[0]
+    outlier_thresh = max(0.06, 2.2 * vs)
+
+    if len(mv_patch_ids) > 0:
+        # Sort by patch id for fast slicing
+        order = np.argsort(p_inv)
+        p_inv_s = p_inv[order]
+        bounds = np.searchsorted(p_inv_s, np.arange(np_patches + 1))
+        for pid in mv_patch_ids:
+            s_i, e_i = bounds[pid], bounds[pid + 1]
+            if e_i - s_i < 4:
+                continue
+            idx_p = order[s_i:e_i]
+            pts_p = P[idx_p]
+            # Robust 2-pass median center + PCA plane normal so outliers don't tilt the consensus plane
+            med_c = np.median(pts_p, axis=0)
+            centered = pts_p - med_c
+            core = centered[np.linalg.norm(centered, axis=1) <= max(0.08, 2.5 * vs)]
+            if len(core) < 4:
+                core = centered
+            cov = core.T @ core
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            if eigvals[2] > 1e-9 and (eigvals[1] - eigvals[0]) / eigvals[2] >= 0.20:
+                n_p = eigvecs[:, 0]
+                res_p = np.abs(centered @ n_p)
+            else:
+                res_p = np.linalg.norm(centered, axis=1)
+            med_res = float(np.median(res_p))
+            cross_res_list.append(med_res)
+            bad_local = res_p > max(outlier_thresh, 2.5 * med_res)
+            if np.any(bad_local) and int(bad_local.sum()) < int(0.45 * len(idx_p)):
+                inconsistent_mask[idx_p[bad_local]] = True
+
+    inconsistent_points_filtered = int(inconsistent_mask.sum())
+    cross_view_residual_m = round(float(np.mean(cross_res_list)), 4) if cross_res_list else 0.0
+
+    if inconsistent_points_filtered > 0 and inconsistent_points_filtered < int(0.6 * len(P)):
+        keep_p = ~inconsistent_mask
+        P, C, F, W, PAR = P[keep_p], C[keep_p], F[keep_p], W[keep_p], PAR[keep_p]
+
+    # 2. Voxelization & distinct frame / parallax-view support
     keys = np.floor(P / vs).astype(np.int64)
     uniq_keys, inv = np.unique(keys, axis=0, return_inverse=True)
     inv = inv.ravel()
     nv = len(uniq_keys)
 
-    # Count DISTINCT frame_ids per voxel (NOT raw point count)
-    vf_pairs = np.column_stack([inv, F])
-    uniq_vf = np.unique(vf_pairs, axis=0)
-    frame_support = np.bincount(uniq_vf[:, 0], minlength=nv)
+    vf_pairs = np.unique(np.column_stack([inv, F]), axis=0)
+    frame_support = np.bincount(vf_pairs[:, 0], minlength=nv)
 
-    # Confidence-weighted centroids + multi-view spatial disagreement filtering
+    par_mask = PAR > 0
+    if np.any(par_mask):
+        vp_pairs = np.unique(np.column_stack([inv[par_mask], F[par_mask]]), axis=0)
+        parallax_support = np.bincount(vp_pairs[:, 0], minlength=nv)
+    else:
+        parallax_support = np.zeros(nv, dtype=np.int64)
+
     w_sum = np.bincount(inv, weights=W, minlength=nv)
     w_safe = np.maximum(1e-9, w_sum)[:, None]
     Pm = np.stack([np.bincount(inv, weights=P[:, k] * W, minlength=nv) for k in range(3)], axis=1) / w_safe
     Cm = np.stack([np.bincount(inv, weights=C[:, k] * W, minlength=nv) for k in range(3)], axis=1) / w_safe
 
-    # Measure per-point spread around voxel centroid; filter extreme inconsistent points in >=3-view voxels
-    pt_dist = np.linalg.norm(P - Pm[inv], axis=1)
-    mv3 = frame_support[inv] >= 3
-    inconsistent_mask = mv3 & (pt_dist > 1.8 * vs)
-    inconsistent_points_filtered = int(inconsistent_mask.sum())
-    if inconsistent_points_filtered > 0 and inconsistent_points_filtered < int(0.5 * len(P)):
-        W_clean = np.where(inconsistent_mask, 0.0, W)
-        wc_sum = np.bincount(inv, weights=W_clean, minlength=nv)
-        valid_c = wc_sum > 1e-9
-        Pm[valid_c] = (
-            np.stack([np.bincount(inv, weights=P[:, k] * W_clean, minlength=nv) for k in range(3)], axis=1)[valid_c]
-            / wc_sum[valid_c, None]
-        )
-        Cm[valid_c] = (
-            np.stack([np.bincount(inv, weights=C[:, k] * W_clean, minlength=nv) for k in range(3)], axis=1)[valid_c]
-            / wc_sum[valid_c, None]
-        )
-    mv_pts = pt_dist[frame_support[inv] >= 2]
-    mean_voxel_spread_m = round(float(np.mean(mv_pts)), 4) if len(mv_pts) > 0 else 0.0
+    # Within-voxel compactness (NOT a global alignment metric)
+    within_dist = np.linalg.norm(P - Pm[inv], axis=1)
+    mv_pts = within_dist[frame_support[inv] >= 2]
+    within_voxel_spread_m = round(float(np.mean(mv_pts)), 4) if len(mv_pts) > 0 else 0.0
 
     mv_mask = frame_support >= 2
     mv_count = int(mv_mask.sum())
     sv_count = int(nv - mv_count)
+    parallax_voxels = int((parallax_support >= 2).sum())
     filter_applied = mv_count >= int(min_multiview_voxels)
-    key_set = set(map(tuple, uniq_keys.tolist()))
-    neighbor_counts = np.zeros(nv, dtype=np.int32)
-    for vi, (kx, ky, kz) in enumerate(uniq_keys.tolist()):
-        nb_c = 0
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    if (dx or dy or dz) and (kx + dx, ky + dy, kz + dz) in key_set:
-                        nb_c += 1
-        neighbor_counts[vi] = nb_c
 
+    # 3. Geometric validation of single-view surfaces (connected component >= 6 & planar/connected to MV)
+    key_map = {tuple(k): idx for idx, k in enumerate(uniq_keys.tolist())}
+    sv_rejected = 0
     if filter_applied:
-        keep_mask = mv_mask | (neighbor_counts >= 3)
+        keep_mask = mv_mask.copy()
+        visited_sv = np.zeros(nv, dtype=bool)
+        for start_v in range(nv):
+            if mv_mask[start_v] or visited_sv[start_v]:
+                continue
+            comp = [start_v]
+            visited_sv[start_v] = True
+            touches_mv = False
+            stack = [start_v]
+            while stack:
+                cur = stack.pop()
+                kx, ky, kz = int(uniq_keys[cur, 0]), int(uniq_keys[cur, 1]), int(uniq_keys[cur, 2])
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for dz in (-1, 0, 1):
+                            if dx == 0 and dy == 0 and dz == 0:
+                                continue
+                            nid = key_map.get((kx + dx, ky + dy, kz + dz))
+                            if nid is None:
+                                continue
+                            if mv_mask[nid]:
+                                touches_mv = True
+                            elif not visited_sv[nid]:
+                                visited_sv[nid] = True
+                                comp.append(nid)
+                                stack.append(nid)
+            if len(comp) >= 6 and (touches_mv or _has_planar_continuity(Pm[comp], vs)):
+                keep_mask[comp] = True
+            else:
+                sv_rejected += len(comp)
+
         Pm, Cm, support_sel = Pm[keep_mask], Cm[keep_mask], frame_support[keep_mask]
     else:
         support_sel = frame_support
@@ -895,26 +1006,33 @@ def fuse_observations(
         Pm, Cm = Pm[top], Cm[top]
 
     return Pm, Cm, {
-        "raw_point_count": int(len(P)),
+        "raw_point_count": int(len(P)) + inconsistent_points_filtered,
         "fused_voxel_count": int(len(Pm)),
         "independent_frame_count": int(len(distinct_frames)),
         "multiview_voxel_count": mv_count,
         "single_view_voxel_count": sv_count,
+        "parallax_supported_voxels": parallax_voxels,
+        "parallax_supported_observations": parallax_obs_count,
+        "max_camera_baseline_m": max_baseline_m,
         "multiview_ratio": round(mv_count / max(1, nv), 3),
         "multiview_filter_applied": bool(filter_applied),
-        "mean_voxel_spread_m": mean_voxel_spread_m,
+        "within_voxel_spread_m": within_voxel_spread_m,
+        "cross_view_residual_m": cross_view_residual_m,
         "inconsistent_points_filtered": inconsistent_points_filtered,
+        "single_view_clusters_rejected": sv_rejected,
     }
 
 
 def analyze_pose_consistency(trajectory: list, confidences: list = None) -> dict:
-    """Computes trajectory consistency & loop-closure candidate metrics without altering poses."""
+    """Computes trajectory consistency, loop-closure candidate, and measurable drift warnings without altering poses."""
     if not trajectory or len(trajectory) < 2:
         return {
             "total_distance_m": 0.0,
             "endpoint_drift_m": None,
             "loop_closure_candidate": False,
             "max_step_m": 0.0,
+            "drift_warning": False,
+            "drift_reason": None,
             "mean_tracking_confidence": round(float(np.mean(confidences)), 3) if confidences else None,
             "min_tracking_confidence": round(float(np.min(confidences)), 3) if confidences else None,
         }
@@ -935,13 +1053,24 @@ def analyze_pose_consistency(trajectory: list, confidences: list = None) -> dict
             loop_candidate = True
             endpoint_drift = round(min_revisit, 3)
 
+    min_conf = round(float(np.min(confidences)), 3) if confidences else None
+    drift_reasons = []
+    if loop_candidate and endpoint_drift is not None and endpoint_drift >= 0.25:
+        drift_reasons.append(f"revisit discrepancy {endpoint_drift:.2f}m")
+    if max_step > 0.65:
+        drift_reasons.append(f"large pose jump {max_step:.2f}m")
+    if min_conf is not None and min_conf < 0.35 and total_dist > 1.0:
+        drift_reasons.append(f"low-confidence tracking ({min_conf:.2f})")
+
     return {
         "total_distance_m": round(total_dist, 3),
         "endpoint_drift_m": endpoint_drift,
         "loop_closure_candidate": bool(loop_candidate),
         "max_step_m": round(max_step, 3),
+        "drift_warning": len(drift_reasons) > 0,
+        "drift_reason": "; ".join(drift_reasons) if drift_reasons else None,
         "mean_tracking_confidence": round(float(np.mean(confidences)), 3) if confidences else None,
-        "min_tracking_confidence": round(float(np.min(confidences)), 3) if confidences else None,
+        "min_tracking_confidence": min_conf,
     }
 
 
@@ -1369,8 +1498,21 @@ def process_scan(S, payload: dict) -> dict:
     for idx, f in enumerate(raw):
         bgr = S.decode_base64_image(f.get("image_base64", ""))
         if bgr is None:
-            frame_diagnostics.append({"frame_id": int(idx), "accepted_observation": False, "rejection_reason": "decode_failed"})
+            frame_diagnostics.append({
+                "frame_id": int(idx),
+                "frame_decoded": False,
+                "tracking_initialized": sess.n >= 1,
+                "registration_succeeded": False,
+                "tracking_confidence_ok": False,
+                "pose_confidence_ok": False,
+                "depth_evidence_ok": False,
+                "selected_as_keyframe": False,
+                "accepted_into_fusion": False,
+                "observation_category": "decode_failed",
+                "rejection_reason": "decode_failed",
+            })
             continue
+        was_initialized = sess.n >= 1
         out = sess.process(bgr, with_points=True)
         S.update_progress(
             10 + int((idx + 1) / n_in * 82),
@@ -1382,6 +1524,14 @@ def process_scan(S, payload: dict) -> dict:
             tel = dict(sess.last_telemetry)
             frame_diagnostics.append({
                 "frame_id": int(idx),
+                "frame_decoded": True,
+                "tracking_initialized": was_initialized,
+                "registration_succeeded": False,
+                "tracking_confidence_ok": False,
+                "pose_confidence_ok": False,
+                "depth_evidence_ok": False,
+                "selected_as_keyframe": False,
+                "accepted_into_fusion": False,
                 "detected_features": tel.get("detected_features", 0),
                 "tracked_features": tel.get("tracked_features", 0),
                 "e_inliers": tel.get("e_inliers", 0),
@@ -1395,43 +1545,65 @@ def process_scan(S, payload: dict) -> dict:
                 "is_pure_rotation": bool(tel.get("is_pure_rotation", False)),
                 "depth_fit_ok": False,
                 "depth_fit_rms": None,
-                "accepted_observation": False,
+                "observation_category": "tracking_failed",
                 "rejection_reason": tel.get("status_reason", "tracking_failed"),
             })
             continue
 
         tel = out["telemetry"]
+        is_init_frame = (tel.get("status_reason") == "initialized")
         conf = float(tel.get("tracking_confidence", 1.0))
         p_conf = float(tel.get("pose_confidence", conf))
-        d_conf = float(tel.get("depth_evidence_confidence", 1.0 if idx == 0 else 0.5))
+        d_conf = float(tel.get("depth_evidence_confidence", 1.0 if is_init_frame else 0.5))
         is_pure_rot = bool(tel.get("is_pure_rotation", False))
+        par_px = float(tel.get("parallax_px", 0.0))
         trans_m = float(tel.get("translation_m", 0.0))
         frame_confs.append(conf)
         pos_now = out["pos"]
         yaw_now = out["yaw"]
 
+        track_ok = conf >= 0.35
+        pose_ok = p_conf >= 0.30 or (is_pure_rot and conf >= 0.55)
+        depth_ok = is_init_frame or ((not is_pure_rot) and par_px >= 1.2)
+
         moved_enough = last_kf_pos is None or float(np.linalg.norm(pos_now - last_kf_pos)) >= 0.02
-        rotated_enough = last_kf_yaw is None or abs(yaw_now - last_kf_yaw) >= math.radians(4.0 if is_pure_rot else 1.5)
+        yaw_diff = 999.0 if last_kf_yaw is None else abs((yaw_now - last_kf_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+        rotated_enough = last_kf_yaw is None or yaw_diff >= math.radians(4.0 if is_pure_rot else 1.5)
         is_kf = (
             last_kf_pos is None
             or moved_enough
             or rotated_enough
             or (not is_pure_rot and idx % 3 == 0)
         )
-        accepted = bool(is_kf and conf >= 0.30 and len(out["points"]) > 0)
-        rej_reason = None
-        if not accepted:
-            if conf < 0.30:
-                rej_reason = "low_tracking_confidence"
-            elif len(out["points"]) == 0:
-                rej_reason = "no_valid_points"
-            elif is_pure_rot and not rotated_enough:
-                rej_reason = "redundant_pure_rotation"
-            else:
-                rej_reason = "non_keyframe"
+
+        if not track_ok:
+            obs_cat, accepted, rej_reason = "weak_tracking", False, "low_tracking_confidence"
+        elif not pose_ok:
+            obs_cat, accepted, rej_reason = "weak_pose", False, "low_pose_confidence"
+        elif len(out["points"]) == 0:
+            obs_cat, accepted, rej_reason = "no_valid_points", False, "no_valid_points"
+        elif is_pure_rot and not rotated_enough:
+            obs_cat, accepted, rej_reason = "redundant_pure_rotation", False, "redundant_pure_rotation"
+        elif not is_kf:
+            obs_cat, accepted, rej_reason = "non_keyframe", False, "non_keyframe"
+        elif is_pure_rot:
+            obs_cat, accepted, rej_reason = "pure_rotation_new_view", True, None
+        elif not depth_ok:
+            obs_cat, accepted, rej_reason = "insufficient_depth_evidence", True, None
+        else:
+            obs_cat, accepted, rej_reason = "reliable_translational", True, None
 
         frame_diagnostics.append({
             "frame_id": int(idx),
+            "frame_decoded": True,
+            "tracking_initialized": True,
+            "registration_succeeded": True,
+            "tracking_confidence_ok": track_ok,
+            "pose_confidence_ok": pose_ok,
+            "depth_evidence_ok": depth_ok,
+            "selected_as_keyframe": is_kf,
+            "accepted_into_fusion": accepted,
+            "observation_category": obs_cat,
             "detected_features": tel.get("detected_features", 0),
             "tracked_features": tel.get("tracked_features", 0),
             "e_inliers": tel.get("e_inliers", 0),
@@ -1441,22 +1613,26 @@ def process_scan(S, payload: dict) -> dict:
             "depth_evidence_confidence": d_conf,
             "rot_deg": tel.get("rot_deg", 0.0),
             "translation_m": trans_m,
-            "parallax_px": tel.get("parallax_px", 0.0),
+            "parallax_px": par_px,
             "is_pure_rotation": is_pure_rot,
-            "depth_fit_ok": tel.get("depth_fit_ok", idx == 0),
+            "depth_fit_ok": tel.get("depth_fit_ok", is_init_frame),
             "depth_fit_rms": tel.get("depth_fit_rms"),
-            "accepted_observation": accepted,
             "rejection_reason": rej_reason,
         })
 
         if accepted:
-            # Down-weight pure-rotation observations relative to parallax-backed frames
-            obs_weight = round(max(0.15, p_conf * (0.45 if is_pure_rot else (0.5 + 0.5 * d_conf))), 3)
+            obs_weight = round(p_conf * (0.40 if is_pure_rot else (0.5 + 0.5 * d_conf)), 3)
             observations.append({
                 "frame_id": int(idx),
                 "points": out["points"],
                 "colors": out["colors"],
                 "tracking_confidence": obs_weight,
+                "pose_confidence": p_conf,
+                "depth_evidence_confidence": d_conf,
+                "parallax_px": par_px,
+                "is_pure_rotation": is_pure_rot,
+                "has_parallax_evidence": bool(depth_ok and not is_pure_rot),
+                "camera_pos": [round(float(v), 4) for v in pos_now],
             })
             last_kf_pos = pos_now.copy()
             last_kf_yaw = yaw_now
@@ -1577,25 +1753,31 @@ def process_scan(S, payload: dict) -> dict:
     S.update_progress(95, "Meshing", "Reconstructing 3D surface mesh", n_in, n_in, n_pts)
     surface_mesh = build_surface_mesh(Pm, Cm, voxel_size=0.08)
     pose_consistency = analyze_pose_consistency(sess.trajectory, frame_confs)
-    pure_rot_cnt = sum(1 for fd in frame_diagnostics if fd.get("is_pure_rotation"))
-    low_par_cnt = sum(1 for fd in frame_diagnostics if fd.get("parallax_px", 0.0) < 1.2 and fd.get("frame_id", 0) > 0)
-    rms_vals = [fd["depth_fit_rms"] for fd in frame_diagnostics if fd.get("depth_fit_rms") is not None]
-    tracked_fds = [fd for fd in frame_diagnostics if fd.get("rejection_reason") != "tracking_failed" and fd.get("rejection_reason") != "decode_failed"]
+    decoded_cnt = sum(1 for fd in frame_diagnostics if fd.get("frame_decoded"))
+    init_cnt = sum(1 for fd in frame_diagnostics if fd.get("tracking_initialized"))
+    reg_fds = [fd for fd in frame_diagnostics if fd.get("registration_succeeded")]
+    accepted_cnt = sum(1 for fd in frame_diagnostics if fd.get("accepted_into_fusion"))
+    pure_rot_cnt = sum(1 for fd in reg_fds if fd.get("is_pure_rotation"))
+    low_par_cnt = sum(1 for fd in reg_fds if not fd.get("depth_evidence_ok"))
+    weak_pose_cnt = sum(1 for fd in reg_fds if not fd.get("pose_confidence_ok"))
+    rms_vals = [fd["depth_fit_rms"] for fd in reg_fds if fd.get("depth_fit_rms") is not None]
     slam_reliability = {
-        "initialized_frames": 1 if sess.n >= 1 else 0,
-        "tracked_frames": len(tracked_fds),
-        "accepted_observations": keyframe_fused_count,
-        "rejected_observations": len(frame_diagnostics) - keyframe_fused_count,
+        "decoded_frames": decoded_cnt,
+        "initialized_frames": init_cnt,
+        "tracked_frames": len(reg_fds),
+        "accepted_observations": accepted_cnt,
+        "rejected_observations": len(frame_diagnostics) - accepted_cnt,
         "pure_rotation_frames": pure_rot_cnt,
         "insufficient_parallax_frames": low_par_cnt,
-        "mean_tracking_confidence": round(float(np.mean([fd["tracking_confidence"] for fd in tracked_fds])), 3) if tracked_fds else 0.0,
-        "mean_pose_confidence": round(float(np.mean([fd["pose_confidence"] for fd in tracked_fds])), 3) if tracked_fds else 0.0,
-        "mean_depth_evidence_confidence": round(float(np.mean([fd["depth_evidence_confidence"] for fd in tracked_fds])), 3) if tracked_fds else 0.0,
+        "weak_pose_frames": weak_pose_cnt,
+        "mean_tracking_confidence": round(float(np.mean([fd["tracking_confidence"] for fd in reg_fds])), 3) if reg_fds else 0.0,
+        "mean_pose_confidence": round(float(np.mean([fd["pose_confidence"] for fd in reg_fds])), 3) if reg_fds else 0.0,
+        "mean_depth_evidence_confidence": round(float(np.mean([fd["depth_evidence_confidence"] for fd in reg_fds])), 3) if reg_fds else 0.0,
         "median_depth_fit_rms": round(float(np.median(rms_vals)), 4) if rms_vals else None,
         "mean_depth_fit_rms": round(float(np.mean(rms_vals)), 4) if rms_vals else None,
     }
-    if pure_rot_cnt > 0.6 * max(1, len(tracked_fds)):
-        quality_warnings.append(f"High pure-rotation ratio ({pure_rot_cnt}/{len(tracked_fds)} frames); walk laterally for stronger depth parallax.")
+    if pure_rot_cnt > 0.6 * max(1, len(reg_fds)):
+        quality_warnings.append(f"High pure-rotation ratio ({pure_rot_cnt}/{len(reg_fds)} frames); walk laterally for stronger depth parallax.")
     if pose_consistency.get("drift_warning"):
         quality_warnings.append("Accumulated pose drift detected between revisited viewpoints.")
 

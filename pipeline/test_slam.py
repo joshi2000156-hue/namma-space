@@ -495,10 +495,111 @@ class TestSlamPipeline(unittest.TestCase):
             {"frame_id": 4, "points": single_wall, "tracking_confidence": 0.7},
         ]
         Pm, _, fstats = slam_core.fuse_observations(obs, voxel_size=0.04, min_multiview_voxels=50)
-        self.assertIn("mean_voxel_spread_m", fstats)
+        self.assertIn("within_voxel_spread_m", fstats)
+        self.assertIn("cross_view_residual_m", fstats)
         self.assertIn("inconsistent_points_filtered", fstats)
         # Valid single-view wall at x=1.5 must be preserved (either via >=3 neighbor support or fallback)
         self.assertTrue(np.any(Pm[:, 0] > 1.2))
+
+
+    def test_phase27b1_synthetic_3d_slam_and_fusion(self):
+        # Synthetic 3D scene with known landmarks at multiple depths (1.8m to 4.2m)
+        rng = np.random.default_rng(123)
+        w, h = 320, 240
+        hfov = 62.0
+        f = (w / 2.0) / np.tan(np.radians(hfov) / 2.0)
+        K = np.array([[f, 0.0, (w - 1) / 2.0], [0.0, f, (h - 1) / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+        # Generate 3D points on a textured back wall (z=3.0) + foreground box (z=1.8) + side wall (z=2.3..3.8)
+        pts_3d = []
+        cols_3d = []
+        for _ in range(280):
+            z = float(rng.choice([1.8, 2.5, 3.2, 4.0]))
+            x = float(rng.uniform(-1.3, 1.3))
+            y = float(rng.uniform(-0.9, 0.9))
+            pts_3d.append([x, y, z])
+            cols_3d.append(tuple(int(c) for c in rng.integers(60, 245, size=3)))
+        pts_3d = np.array(pts_3d, dtype=np.float64)
+
+        def render_view(R_cw, t_cw):
+            img = np.full((h, w, 3), 24, dtype=np.uint8)
+            Pc = (R_cw @ pts_3d.T).T + t_cw
+            for idx_p, (X, Y, Z) in enumerate(Pc):
+                if Z <= 0.4:
+                    continue
+                u = int(round(f * (X / Z) + K[0, 2]))
+                v = int(round(f * (Y / Z) + K[1, 2]))
+                if 6 <= u < w - 6 and 6 <= v < h - 6:
+                    cv2.circle(img, (u, v), 4, cols_3d[idx_p], -1)
+            return img
+
+        class SynthS:
+            @staticmethod
+            def compute_raw_midas_inverse_depth(bgr, grid_w=64, grid_h=48):
+                return np.tile(np.linspace(0.25, 0.75, grid_w, dtype=np.float32), (grid_h, 1))
+
+        sess = slam_core.SlamSession(SynthS, gw=64, gh=48, hfov_deg=hfov)
+        img0 = render_view(np.eye(3), np.zeros(3))
+        self.assertIsNotNone(sess.process(img0, with_points=False))
+
+        # A. Pure rotation (4 deg yaw, zero translation)
+        rad4 = np.radians(4.0)
+        R_rot = np.array([[np.cos(rad4), 0, np.sin(rad4)], [0, 1, 0], [-np.sin(rad4), 0, np.cos(rad4)]])
+        img_rot = render_view(R_rot, np.zeros(3))
+        out_rot = sess.process(img_rot, with_points=False)
+        self.assertIsNotNone(out_rot)
+        self.assertTrue(out_rot["telemetry"]["is_pure_rotation"])
+        self.assertLess(out_rot["telemetry"]["translation_m"], 0.03)
+
+        # B/C/E. Sideways + Forward translation from img0 -> genuine parallax & positive translation
+        sess2 = slam_core.SlamSession(SynthS, gw=64, gh=48, hfov_deg=hfov)
+        sess2.process(img0, with_points=False)
+        img_side = render_view(np.eye(3), np.array([-0.18, 0.0, 0.0]))
+        out_side = sess2.process(img_side, with_points=False)
+        self.assertIsNotNone(out_side)
+        self.assertGreater(out_side["telemetry"]["parallax_px"], 1.2)
+        self.assertGreater(out_side["telemetry"]["translation_m"], 0.0)
+        self.assertFalse(out_side["telemetry"]["is_pure_rotation"])
+
+        # D. Combined rotation + translation
+        img_rt = render_view(R_rot, np.array([-0.15, 0.0, 0.12]))
+        out_rt = sess2.process(img_rt, with_points=False)
+        self.assertIsNotNone(out_rt)
+        self.assertGreater(out_rt["telemetry"]["parallax_px"], 1.2)
+
+        # H/I/J/K. Cross-observation outlier filter + geometric single-view surface validation
+        wx, wy = np.meshgrid(np.linspace(-0.4, 0.4, 15), np.linspace(0.0, 0.8, 15))
+        wall_mv = np.column_stack([wx.ravel(), wy.ravel(), np.zeros(wx.size)])
+        # Frame 3 has a localized outlier patch shifted +0.09m in Z inside the same coarse patch (3*0.035=0.105m)
+        bad_patch = np.column_stack([np.linspace(0.01, 0.05, 4), np.full(4, 0.42), np.full(4, 0.095)])
+        # Valid single-view thin wall patch (>= 6 voxels, planar)
+        svx, svy = np.meshgrid(np.linspace(1.2, 1.5, 9), np.linspace(0.0, 0.3, 9))
+        sv_wall = np.column_stack([svx.ravel(), svy.ravel(), np.zeros(svx.size)])
+        # Dense isotropic 3D noise blob (0.14m cube -> low planarity) + tiny 3-voxel floater
+        noise_cube = rng.uniform([2.5, 0.5, 2.5], [2.64, 0.64, 2.64], size=(120, 3))
+        tiny_floater = np.array([[4.0, 1.0, 4.0], [4.03, 1.0, 4.0], [4.0, 1.03, 4.0]])
+
+        obs = [
+            {"frame_id": 1, "points": wall_mv, "tracking_confidence": 0.9, "has_parallax_evidence": True, "camera_pos": [0.0, 1.4, 2.0]},
+            {"frame_id": 2, "points": wall_mv + np.array([0.0, 0.0, 0.004]), "tracking_confidence": 0.9, "has_parallax_evidence": True, "camera_pos": [0.4, 1.4, 2.0]},
+            {"frame_id": 3, "points": np.vstack([wall_mv, bad_patch]), "tracking_confidence": 0.9, "has_parallax_evidence": False, "camera_pos": [0.4, 1.4, 2.0]},
+            {"frame_id": 4, "points": np.vstack([sv_wall, noise_cube, tiny_floater]), "tracking_confidence": 0.8, "has_parallax_evidence": True, "camera_pos": [0.8, 1.4, 2.0]},
+        ]
+        Pm, _, fstats = slam_core.fuse_observations(obs, voxel_size=0.035, min_multiview_voxels=50)
+        self.assertGreater(fstats["inconsistent_points_filtered"], 0)
+        self.assertGreater(fstats["single_view_clusters_rejected"], 0)
+        self.assertGreater(fstats["parallax_supported_voxels"], 0)
+        self.assertGreater(fstats["max_camera_baseline_m"], 0.7)
+        # Valid single-view wall at x in [1.2, 1.5] preserved
+        self.assertTrue(np.any((Pm[:, 0] >= 1.18) & (Pm[:, 0] <= 1.52)))
+        # Tiny floater at x=4.0 rejected
+        self.assertFalse(np.any(Pm[:, 0] > 3.5))
+        # Dense isotropic noise blob at x in [2.5, 2.64] rejected
+        self.assertFalse(np.any((Pm[:, 0] > 2.4) & (Pm[:, 0] < 2.8)))
+
+        # Pose drift diagnostic check
+        pc = slam_core.analyze_pose_consistency([[0, 1.4, 0], [0.7, 1.4, 0], [1.4, 1.4, 0], [1.0, 1.4, 0], [0.32, 1.4, 0], [0.32, 1.4, 0]], [0.9]*6)
+        self.assertTrue(pc["drift_warning"])
 
 
 if __name__ == "__main__":
