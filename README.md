@@ -1,39 +1,35 @@
 # Namma Space
 
-Namma Space is a web-based indoor spatial viewer and experimental monocular video-to-3D reconstruction project. The frontend uses Three.js and Vite. The optional Python backend uses OpenCV and PyTorch with MiDaS_small depth estimation.
+Namma Space is an indoor spatial viewer and experimental monocular video-to-3D reconstruction project. The frontend uses Three.js and Vite. The Python backend uses OpenCV, PyTorch, MiDaS_small depth estimation, and YOLOv8n object detection.
 
-## Current Round 2 branch status
-
-- The web viewer and navigation code are in this repository.
-- The Python API exposes health, progress, live-frame, and video-reconstruction endpoints.
-- The reconstruction pipeline uses KLT feature tracking, visual-odometry geometry, relative monocular depth, and 3D point/voxel fusion.
-- **YOLO object detection is disabled in this deployment branch** to reduce memory use on Render's 512 MB free instance. Detection fields may therefore be empty.
-- **Hosted MiDaS readiness must be checked before claiming live reconstruction works.** Visit `/api/health`; live depth reconstruction should only be demonstrated when `midas_loaded` is `true` and an actual team-recorded capture has been processed successfully.
-
-Do not describe relative MiDaS depth as independently measured metric depth. The code maps relative inverse depth into an assumed distance range; absolute scale can drift without external calibration.
-
-## Features in the codebase
+## Current Round 2 implementation
 
 - Three.js indoor scene viewer with orbit and first-person navigation modes.
-- Point-cloud / PLY scene viewing and scene import workflows.
-- POI display and search, occupancy-grid pathfinding, and route visualization.
-- Browser camera capture and uploaded-video reconstruction workflows that call the Python backend.
-- A Python pipeline for feature tracking, pose estimation, MiDaS depth inference, scene fusion, and scene-schema validation.
+- Browser camera capture and uploaded-video reconstruction workflows.
+- KLT feature tracking and visual-odometry geometry.
+- MiDaS_small monocular relative-depth inference.
+- YOLOv8n object/furniture detection and localization.
+- 3D point/voxel fusion and scene-schema validation.
+- POI display/search, occupancy-grid pathfinding, and route visualization.
+- HTTP health, progress, live-frame, and uploaded-scan API endpoints.
 
-Availability of backend-dependent features depends on the backend health status and available memory. A locally working workflow does not prove that the hosted instance can run the same model.
+**Both neural models are enabled in this branch.** The complete backend needs more memory than Render Free's 512 MB instance provided. Deploy it on a VM with sufficient RAM (the Oracle VM described in [ORACLE_DEPLOYMENT.md](docs/ORACLE_DEPLOYMENT.md) is the intended alternative). Do not deploy the full model stack on Render Free and expect reliable initialization.
+
+Depth note: MiDaS_small produces relative inverse depth. The pipeline maps this into an assumed range; it is not independently measured metric depth. Absolute scale can drift without external calibration.
 
 ## Repository layout
 
 - `src/`: frontend viewer, navigation, capture, and scene-building modules.
 - `pipeline/`: Python HTTP server, SLAM/reconstruction pipeline, schema validation, and Python tests.
 - `tests/`: JavaScript automated tests.
-- `public/test/`: development/test assets. Use these as Round 2 evidence only if the team can verify that the source capture was recorded by the team. They do not replace the mandatory unedited RAW_CAPTURE videos and capture log.
+- `public/test/`: development/test assets. Verify provenance before using any asset as submission evidence. The folder does not replace the mandatory unedited RAW_CAPTURE videos and capture log.
 - `docs/`: architecture, deployment notes, engineering audit, and earlier technical notes.
 
 ## Requirements
 
 - Node.js 18 or newer.
-- Python 3.11 recommended (the hosted Render service is configured for Python 3.11.11).
+- Python 3.11 recommended.
+- Linux x86_64 is the simplest target for the documented Oracle deployment. Check the server architecture with `uname -m` before installing PyTorch; ARM/Ampere instances may require different compatible wheels.
 
 Install frontend dependencies:
 
@@ -41,14 +37,12 @@ Install frontend dependencies:
 npm ci
 ```
 
-Install Python backend dependencies:
+Install Python dependencies:
 
 ```bash
-python -m venv .venv
-# Windows PowerShell:
-.venv\\Scripts\\Activate.ps1
-# macOS / Linux:
+python3.11 -m venv .venv
 source .venv/bin/activate
+pip install --upgrade pip
 pip install -r pipeline/requirements.txt
 ```
 
@@ -72,6 +66,28 @@ npm run dev
 
 Vite serves the frontend at the local URL printed in the terminal. The `dev` script starts Vite only; it does not start the Python process.
 
+## Configure a hosted backend
+
+The frontend reads `VITE_API_BASE_URL` at build time. Set it to the HTTPS origin of the Python API, for example:
+
+```text
+VITE_API_BASE_URL=https://api.your-domain.example
+```
+
+Add that variable to the Vercel/Netlify frontend project and redeploy the frontend. The same API base is used by uploaded-video and live-camera calls. Browser camera access requires a secure context (HTTPS, or localhost for local development).
+
+For a Linux VM deployment, follow [docs/ORACLE_DEPLOYMENT.md](docs/ORACLE_DEPLOYMENT.md). Keep the Python app behind an HTTPS reverse proxy and do not publish port 8000 directly to the internet.
+
+## Backend API
+
+- `GET /api/health` - server and model readiness.
+- `GET /api/progress` - reconstruction progress.
+- `POST /api/slam-depth` - process a live camera frame and return depth/pose/detections.
+- `POST /api/finalize-surface` - finalize the live surface payload.
+- `POST /api/reconstruct-scan` - reconstruct a scene from uploaded keyframes.
+
+Before a demo, check `/api/health` and confirm both `midas_loaded` and `yolo_loaded` are `true`. A process being online is not proof that the model weights loaded.
+
 ## Tests and build
 
 ```bash
@@ -85,27 +101,14 @@ node --test tests/pathfinding.test.js
 python -m unittest pipeline/test_slam.py -v
 ```
 
-## Backend API
+## Open-source credits and licensing
 
-- `GET /api/health` - server and model readiness.
-- `GET /api/progress` - reconstruction progress.
-- `POST /api/slam-depth` - process a live camera frame.
-- `POST /api/reconstruct-scan` - reconstruct a scene from uploaded keyframes.
-
-Check `/api/health` before a demo. A response with `midas_loaded: false` means depth-based reconstruction is not ready on that instance.
-
-## Deployment notes
-
-The frontend is static and can be hosted on Vercel, Netlify, or GitHub Pages. The Python backend must be hosted separately; static hosting does not execute Python. The current Render free instance has a 512 MB RAM limit, so it may be unable to load MiDaS even with YOLO disabled. Do not claim the hosted reconstruction path is operational until a full test on the deployed URL succeeds.
-
-## Open-source credits
-
-See [CREDITS.md](CREDITS.md) for the main libraries, upstream projects, license identifiers, and model-weight cautions.
+See [CREDITS.md](CREDITS.md). In particular, review the current Ultralytics/YOLO licensing terms and the separate terms for pretrained model weights and training datasets before commercial distribution. This project-level credit file is not legal advice or a complete SBOM.
 
 ## Round 2 capture and integrity requirements
 
-- Record the submitted room walkthroughs yourselves, using your own space and phone.
+- Record submitted walkthroughs yourselves, using your own space and phone.
 - Keep the original, unedited phone videos as RAW_CAPTURE evidence.
 - Do not submit public datasets, another team's footage, generated room geometry, or a prebuilt reconstruction as if it came from your scan.
 - The abstract, narrated video, source code, and hosted demo must describe the same implementation and only claim features that were actually tested.
-- Do not put API keys, passwords, or private tokens in this repository.
+- Do not put API keys, passwords, private tokens, or server credentials in this repository.
