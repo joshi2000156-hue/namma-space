@@ -46,12 +46,18 @@ MODELS_LOADING = True
 
 def _load_ai_models_background():
     global YOLO_MODEL, MIDAS_MODEL, MIDAS_TRANSFORM, MIDAS_DEVICE, MODELS_LOADING
-    # Keep YOLO_MODEL=None so slam_core and other handlers safely skip detections.
-    print(
-        "[AI BACKEND] YOLO disabled to stay within Render Free 512MB RAM; "
-        "object detections are temporarily unavailable.",
-        flush=True,
-    )
+    # Load YOLOv8n for semantic object/furniture detection.
+    # Run the full backend on a VM with sufficient RAM; Render Free's 512MB limit
+    # was insufficient for simultaneous YOLO + PyTorch MiDaS initialization.
+    try:
+        from ultralytics import YOLO
+
+        model_path = Path(__file__).resolve().parent.parent / "yolov8n.pt"
+        YOLO_MODEL = YOLO(str(model_path) if model_path.exists() else "yolov8n.pt")
+        print("[AI BACKEND] Loaded pre-trained YOLOv8n (yolov8n.pt) successfully!", flush=True)
+    except Exception as e:
+        YOLO_MODEL = None
+        print(f"[AI BACKEND] YOLOv8n unavailable ({type(e).__name__}: {e}).", flush=True)
 
     try:
         import torch
