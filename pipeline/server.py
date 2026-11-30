@@ -42,6 +42,7 @@ MIDAS_MODEL = None
 MIDAS_TRANSFORM = None
 MIDAS_DEVICE = "cpu"
 MODELS_LOADING = True
+CORS_ALLOW_ORIGIN = os.environ.get("CORS_ALLOW_ORIGIN", "*")
 
 
 def _load_ai_models_background():
@@ -896,7 +897,7 @@ class ReconstructionRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
@@ -912,7 +913,7 @@ class ReconstructionRequestHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "0")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN)
             self.end_headers()
         else:
             self.send_response(404)
