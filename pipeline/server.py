@@ -836,10 +836,9 @@ def process_scan_to_3d_scene(payload: dict) -> dict:
 
 class ReconstructionRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        msg = args[0] if args else ""
-        if "/api/progress" not in msg and "/api/slam-depth" not in msg:
-            super().log_message(format, *args)
-
+    msg = str(args[0]) if args else ""
+    if "/api/progress" not in msg and "/api/slam-depth" not in msg:
+        super().log_message(format, *args)
     def _send_json(self, status_code: int, data: dict):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
