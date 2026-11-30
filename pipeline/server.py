@@ -66,9 +66,9 @@ def _load_ai_models_background():
         trusted_text = trusted_list.read_text(encoding="utf-8") if trusted_list.exists() else ""
         trusted_repo = "rwightman_gen-efficientnet-pytorch"
         if trusted_repo not in trusted_text.splitlines():
-            separator = "" if not trusted_text or trusted_text.endswith("\\n") else "\\n"
+            separator = "" if not trusted_text or trusted_text.endswith("\n") else "\n"
             trusted_list.write_text(
-                trusted_text + separator + trusted_repo + "\\n",
+                trusted_text + separator + trusted_repo + "\n",
                 encoding="utf-8",
             )
 
