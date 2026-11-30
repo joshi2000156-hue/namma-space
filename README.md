@@ -112,3 +112,7 @@ See [CREDITS.md](CREDITS.md). In particular, review the current Ultralytics/YOLO
 - Do not submit public datasets, another team's footage, generated room geometry, or a prebuilt reconstruction as if it came from your scan.
 - The abstract, narrated video, source code, and hosted demo must describe the same implementation and only claim features that were actually tested.
 - Do not put API keys, passwords, private tokens, or server credentials in this repository.
+
+## Round 2 submission requirements
+
+See [docs/ROUND2_SUBMISSION_CHECKLIST.md](docs/ROUND2_SUBMISSION_CHECKLIST.md) for the mandatory Drive, LINKS.TXT, abstract PDF, raw capture, narrated video, web app, repository, and sharing checks. The official sample folder remains authoritative for exact folder/file names, all six link keys, the capture-log schema, and abstract page-by-page order; do not submit guessed placeholders. The repository's own `public/test/` assets are development/test assets and are not proof of a team-recorded capture.
