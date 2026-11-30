@@ -33,8 +33,9 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ---------------------------------------------------------------------------
-# 1. Non-Blocking Background Loader for Pre-Trained YOLOv8n & PyTorch MiDaS_small
-#    (Binds HTTP port 8000 in <50ms so Vite proxy NEVER hits ETIMEDOUT!)
+# 1. Non-Blocking Background Loader for PyTorch MiDaS_small.
+#    YOLO is intentionally disabled on Render Free because the 512MB RAM
+#    limit was exceeded when both models were loaded together.
 # ---------------------------------------------------------------------------
 YOLO_MODEL = None
 MIDAS_MODEL = None
@@ -45,14 +46,12 @@ MODELS_LOADING = True
 
 def _load_ai_models_background():
     global YOLO_MODEL, MIDAS_MODEL, MIDAS_TRANSFORM, MIDAS_DEVICE, MODELS_LOADING
-    try:
-        from ultralytics import YOLO
-
-        model_path = Path(__file__).resolve().parent.parent / "yolov8n.pt"
-        YOLO_MODEL = YOLO(str(model_path) if model_path.exists() else "yolov8n.pt")
-        print("[AI BACKEND] Loaded pre-trained YOLOv8n (yolov8n.pt) successfully!", flush=True)
-    except Exception as e:
-        print(f"[AI BACKEND] YOLOv8n unavailable ({e}).", flush=True)
+    # Keep YOLO_MODEL=None so slam_core and other handlers safely skip detections.
+    print(
+        "[AI BACKEND] YOLO disabled to stay within Render Free 512MB RAM; "
+        "object detections are temporarily unavailable.",
+        flush=True,
+    )
 
     try:
         import torch
