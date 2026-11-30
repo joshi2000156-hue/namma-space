@@ -900,8 +900,24 @@ class ReconstructionRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._send_json(200, {"status": "ok"})
 
+    def do_HEAD(self):
+        # Render may probe the root path with HEAD. Return a healthy status
+        # without a response body so the platform does not see HTTP 501.
+        if self.path == "/" or self.path.startswith("/api/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "0")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def do_GET(self):
-        if self.path.startswith("/api/progress"):
+        if self.path == "/":
+            self._send_json(200, {"status": "online"})
+        elif self.path.startswith("/api/progress"):
             self._send_json(200, PROGRESS_STATE)
         elif self.path.startswith("/api/health"):
             self._send_json(
