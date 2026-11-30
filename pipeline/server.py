@@ -76,7 +76,9 @@ def _load_ai_models_background():
         MIDAS_TRANSFORM = midas_transforms.small_transform
         print(f"[AI BACKEND] Loaded pre-trained MiDaS_small Neural Depth model on {MIDAS_DEVICE}!", flush=True)
     except Exception as e:
-        print(f"[AI BACKEND] MiDaS_small unavailable ({e}), using geometric RGB-D fallback.", flush=True)
+        import traceback
+        print(f"[AI BACKEND] MiDaS_small unavailable: {type(e).__name__}: {e}", flush=True)
+        traceback.print_exc()
     finally:
         MODELS_LOADING = False
 
