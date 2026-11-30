@@ -15,11 +15,11 @@ This project uses or references the following third-party software. The links be
 | [gen-efficientnet-pytorch](https://github.com/rwightman/gen-efficientnet-pytorch) | EfficientNet implementation used by the MiDaS_small model path | Apache-2.0: https://github.com/rwightman/gen-efficientnet-pytorch/blob/master/LICENSE |
 | [timm / PyTorch Image Models](https://github.com/huggingface/pytorch-image-models) | Installed Python model utility dependency | Apache-2.0 for code: https://github.com/huggingface/pytorch-image-models/blob/main/LICENSE |
 
-## YOLO status
+## YOLO / Ultralytics
 
-YOLOv8/Ultralytics object detection is disabled in the current Round 2 deployment branch to keep the backend within the available memory budget. The `ultralytics` package is not in the current `pipeline/requirements.txt`. Do not describe YOLO detection as an active feature of this branch or demo.
+YOLOv8n object detection is enabled in the current Round 2 backend branch and is installed through `ultralytics`. The code can skip detections if model initialization fails, so confirm `yolo_loaded: true` in `/api/health` before claiming the hosted demo has object detection working.
 
-If YOLO is reintroduced, review the current [Ultralytics AGPL-3.0 license](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) and all applicable model-weight terms before use or distribution.
+Ultralytics publishes its code under [AGPL-3.0](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) and offers separate licensing for use cases that cannot comply with AGPL obligations. Review the current license and seek appropriate guidance before incorporating it into a commercial/proprietary distribution. Also verify the exact YOLO checkpoint terms independently; code and weights do not necessarily share identical terms.
 
 ## Important model-weight caveat
 
